@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pin WCN6855 (ath11k_pci) wlan0 to a deterministic locally-administered MAC
+# before NetworkManager starts. Without fused OTP MAC in BDF, ath11k generates
+# a random 00:03:7f:12:xx:xx MAC on every reboot, causing NetworkManager profiles
+# bound to mac-address=... to stop matching and Steam to ask for the Wi-Fi password again.
+[Match]
+Driver=ath11k_pci
+
+[Link]
+MACAddress=02:b5:73:10:00:01
+MACAddressPolicy=none
