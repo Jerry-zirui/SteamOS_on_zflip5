@@ -2,45 +2,128 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Jerry-zirui (https://github.com/Jerry-zirui/SteamOS_on_zflip5)
 #
-# Keep Gamescope Xwayland #0 in native 22:9 ultrawide (2640x1080)
-# when Steam tries to revert DISPLAY=:0 back to 16:9 1920x1080.
+# 1. Keep Gamescope Xwayland :0 in native 22:9 ultrawide (2640x1080) when Steam
+#    tries to revert DISPLAY=:0 back to 16:9 1920x1080.
+# 2. Inject the 5-tier 22:9 golden resolution ladder (2640x1080, 2200x900,
+#    1760x720, 1540x630, 1320x540) into both :0 (Steam UI) and :1 (Games)
+#    at the active refresh rate so games offer full-screen 22:9 modes natively
+#    for Gamescope NIS/FSR upscaling with zero black bars.
 set -u
 
 export DISPLAY="${DISPLAY:-:0}"
 
-# Wait up to 60s for Gamescope Xwayland :0 and XRR state to become ready
+# 5-tier 22:9 golden ladder (100%, 83%, 67%, 58%, 50% of 2640x1080)
+LADDER_MODES=(
+  "2640 1080"
+  "2200 900"
+  "1760 720"
+  "1540 630"
+  "1320 540"
+)
+
+# Wait up to 60s for Gamescope Xwayland :0 to become ready
 for _ in $(seq 1 60); do
-  xprop -root GAMESCOPE_PID >/dev/null 2>&1 && break
+  xprop -display :0 -root GAMESCOPE_PID >/dev/null 2>&1 && break
   sleep 1
 done
 
-enforce_ultrawide() {
+inject_ladder() {
+  local disp="$1"
+  local xr out cur_hz hz w h name htot vtot pclk
+  xr="$(DISPLAY="$disp" xrandr --current 2>/dev/null)" || return 0
+  out="$(awk '/ connected/{print $1; exit}' <<<"$xr")"
+  [[ -n "$out" ]] || return 0
+
+  # Match the display's current refresh rate (e.g. 60 or 120 Hz)
+  cur_hz="$(awk '/\*/{gsub(/[^0-9.]/, "", $2); print int($2 + 0.5); exit}' <<<"$xr")"
+  if [[ -n "$cur_hz" && "$cur_hz" -ge 30 && "$cur_hz" -le 240 ]]; then
+    hz="$cur_hz"
+  else
+    hz=60
+  fi
+
+  local entry fallback
+  for entry in "${LADDER_MODES[@]}"; do
+    read -r w h <<<"$entry"
+    name="${w}x${h}"
+    fallback="${name}_b5q"
+    # If native WxH is attached, drop any fallback copy and move on
+    if grep -qE "^[[:space:]]+${name}[[:space:]]" <<<"$xr"; then
+      if grep -qE "^[[:space:]]+${fallback}[[:space:]]" <<<"$xr"; then
+        DISPLAY="$disp" xrandr --delmode "$out" "$fallback" >/dev/null 2>&1 || true
+        DISPLAY="$disp" xrandr --rmmode "$fallback" >/dev/null 2>&1 || true
+      fi
+      continue
+    fi
+    # Skip if fallback copy is already attached
+    if grep -qE "^[[:space:]]+${fallback}[[:space:]]" <<<"$xr"; then
+      continue
+    fi
+    htot=$((w + 80))
+    vtot=$((h + 40))
+    pclk="$(awk -v ht="$htot" -v vt="$vtot" -v r="$hz" 'BEGIN{printf "%.3f", ht * vt * r / 1000000.0}')"
+    DISPLAY="$disp" xrandr --newmode "$name" "$pclk" \
+      "$w" $((w + 24)) $((w + 56)) "$htot" \
+      "$h" $((h + 3)) $((h + 10)) "$vtot" \
+      +hsync +vsync >/dev/null 2>&1 || true
+    if ! DISPLAY="$disp" xrandr --addmode "$out" "$name" >/dev/null 2>&1; then
+      # Gamescope Xwayland :1 reserves the bare "2640x1080" name while unattached;
+      # fall back to a unique name so all 5 22:9 tiers are always selectable.
+      DISPLAY="$disp" xrandr --newmode "$fallback" "$pclk" \
+        "$w" $((w + 24)) $((w + 56)) "$htot" \
+        "$h" $((h + 3)) $((h + 10)) "$vtot" \
+        +hsync +vsync >/dev/null 2>&1 || true
+      DISPLAY="$disp" xrandr --addmode "$out" "$fallback" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+enforce_display0() {
   local cur_res
-  cur_res="$(xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')"
+  cur_res="$(DISPLAY=:0 xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')"
   if [[ "$cur_res" == "1920x1080" ]]; then
-    xprop -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
+    xprop -display :0 -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
       -set GAMESCOPE_XWAYLAND_MODE_CONTROL "0, 2640, 1080, 1" >/dev/null 2>&1 || true
+  fi
+  inject_ladder :0
+}
+
+watch_display() {
+  local disp="$1"
+  local handler="$2"
+  if command -v xev >/dev/null 2>&1; then
+    DISPLAY="$disp" xev -root -event randr 2>/dev/null | while IFS= read -r line; do
+      case "$line" in
+        *RRScreenChangeNotify*|*RRNotify*)
+          "$handler" "$disp"
+          ;;
+      esac
+    done
+  else
+    while true; do
+      "$handler" "$disp"
+      sleep 15
+    done
   fi
 }
 
-# Brief startup settle window (catch Steam's initial mode switch)
-for _ in $(seq 1 20); do
-  enforce_ultrawide
+# Brief startup settle window (catch Steam's initial mode switches on :0 and :1)
+for _ in $(seq 1 15); do
+  enforce_display0
+  [[ -S /tmp/.X11-unix/X1 ]] && inject_ladder :1
   sleep 1
 done
 
-# Event-driven watch: avoid periodic xrandr output probing that flickers overlay bars
-if command -v xev >/dev/null 2>&1; then
-  xev -root -event randr 2>/dev/null | while IFS= read -r line; do
-    case "$line" in
-      *RRScreenChangeNotify*|*RRNotify*)
-        enforce_ultrawide
-        ;;
-    esac
-  done
-else
-  while true; do
-    enforce_ultrawide
-    sleep 15
-  done
+# Event-driven watchers for both :0 (Steam UI) and :1 (Games); zero idle polling
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null || true; exit 0' INT TERM
+
+watch_display :0 enforce_display0 &
+pids+=($!)
+
+if [[ -S /tmp/.X11-unix/X1 ]]; then
+  watch_display :1 inject_ladder &
+  pids+=($!)
 fi
+
+wait

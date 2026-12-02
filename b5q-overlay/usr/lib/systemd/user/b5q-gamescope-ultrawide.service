@@ -1,5 +1,5 @@
 [Unit]
-Description=Z Flip 5 Gamescope 22:9 Ultrawide Xwayland Mode Enforcer (1760x720)
+Description=Z Flip 5 Gamescope 22:9 Ultrawide Mode & Resolution Ladder (2640x1080)
 PartOf=gamescope-session.target
 After=gamescope-session.service steam.service
 
