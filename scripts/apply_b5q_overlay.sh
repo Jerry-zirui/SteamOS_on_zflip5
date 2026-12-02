@@ -124,10 +124,12 @@ for sub in qcom/sm8550 ath11k/WCN6855 qca tsp_synaptics; do
         rsync -a --exclude='._*' "$FW_SRC/$sub/" "$R/usr/lib/firmware/$sub/"
     fi
 done
-# WCN6855 BT NVM: btqca requests qca/wcnhpnv21g.bin before falling back to generic qca/hpnv21g.bin;
-# B5Q iPA 00092 board NVM hpnv21.b9a (non-g) restores full Classic/BLE RF margin and clean JustWorks HOGP.
-if [ -f "$R/usr/lib/firmware/qca/hpnv21.b9a" ]; then
-    ln -sfn hpnv21.b9a "$R/usr/lib/firmware/qca/wcnhpnv21g.bin"
+# WCN6855 BT NVM: btqca requests qca/wcnhpnv21g.bin on GF (g-variant) silicon.
+# Non-g hpnv21.b9a misconfigures the B5Q 2.4 GHz BT RF front-end (-104 dBm RSSI
+# at 10 cm, severe BLE packet loss); hpnv21g.bin restores +40 to +60 dB RF margin
+# (-44 to -66 dBm on BLE gamepads and -53 to -55 dBm on nearby BLE devices).
+if [ -f "$R/usr/lib/firmware/qca/hpnv21g.bin" ]; then
+    ln -sfn hpnv21g.bin "$R/usr/lib/firmware/qca/wcnhpnv21g.bin"
 fi
 for f in tfa98xx.cnt regulatory.db regulatory.db.p7s; do
     [ -f "$FW_SRC/$f" ] && cp -f "$FW_SRC/$f" "$R/usr/lib/firmware/$f"
