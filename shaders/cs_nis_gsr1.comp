@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Snapdragon GSR 1.0 (Single-Pass Cross-Resolution Edge-Directed Upscaler)
+// Drop-in replacement for Gamescope's cs_nis.comp / cs_nis_fp16.comp (SHADER_TYPE_NIS).
+//
+// Dispatched by Gamescope as div_roundup(outW, 32) x div_roundup(outH, 24) x 1.
+// 16x12 threads x (2x2 output pixels per thread) = exact 32x24 tile coverage.
+// DescriptorSet 0 matches Gamescope 3.16.x exactly:
+//   binding 0 : const_buffer UBO (112 bytes, offsets 0..108)
+//   binding 1 : writeonly rgba8 image2D dst
+//   binding 3 : sampler2D s_samplers[16] (s_samplers[0] = input game texture)
+#version 450
+
+#ifndef SHOW_GSR_BADGE
+#define SHOW_GSR_BADGE 1
+#endif
+
+layout(local_size_x = 16, local_size_y = 12, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform const_buffer
+{
+    float kDetectRatio;
+    float kDetectThres;
+    float kMinContrastRatio;
+    float kRatioNorm;
+
+    float kContrastBoost;
+    float kEps;
+    float kSharpStartY;
+    float kSharpScaleY;
+
+    float kSharpStrengthMin;
+    float kSharpStrengthScale;
+    float kSharpLimitMin;
+    float kSharpLimitScale;
+
+    float kScaleX;
+    float kScaleY;
+
+    float kDstNormX;
+    float kDstNormY;
+    float kSrcNormX;
+    float kSrcNormY;
+
+    uint kInputViewportOriginX;
+    uint kInputViewportOriginY;
+    uint kInputViewportWidth;
+    uint kInputViewportHeight;
+
+    uint kOutputViewportOriginX;
+    uint kOutputViewportOriginY;
+    uint kOutputViewportWidth;
+    uint kOutputViewportHeight;
+
+    float reserved0;
+    float reserved1;
+};
+
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dst;
+layout(set = 0, binding = 3) uniform sampler2D s_samplers[16];
+
+float approxLuma(vec3 c)
+{
+    return dot(c, vec3(0.25, 0.50, 0.25));
+}
+
+// Fast rational Lanczos2 kernel: positive lobe on [0,1), negative sharpening lobe on (1,4)
+float lanczos2Fast(float distSq)
+{
+    float a = distSq - 4.0;
+    float b = distSq * a - a;
+    return b * (a * a);
+}
+
+vec2 accumTap(float dx, float dy, float lum, vec2 dir, float aniso)
+{
+    float u = dx * dir.x + dy * dir.y;
+    float v = -dx * dir.y + dy * dir.x;
+    float d = clamp(u * u * aniso + v * v, 0.0, 4.0);
+    float w = lanczos2Fast(d);
+    return vec2(w * lum, w);
+}
+
+#if SHOW_GSR_BADGE
+int badgeRow(int ch, int r)
+{
+    if (ch == 0) { if (r == 0 || r == 6) return 14; if (r == 2) return 16; if (r == 3) return 23; return 17; } // G
+    if (ch == 1) { if (r == 0) return 15; if (r == 1 || r == 2) return 16; if (r == 3) return 14; if (r == 4 || r == 5) return 1; return 30; } // S
+    if (ch == 2) { if (r == 0 || r == 3) return 30; if (r == 1 || r == 2 || r == 6) return 17; if (r == 4) return 20; return 18; } // R
+    if (ch == 4) { if (r == 0 || r == 6) return 14; return 17; } // O
+    if (ch == 5) { if (r == 1) return 25; if (r == 2) return 21; if (r == 3) return 19; return 17; } // N
+    return 0;
+}
+
+vec3 overlayBadge(vec3 rgb, ivec2 p)
+{
+    if (p.x < 16 || p.x >= 104 || p.y < 16 || p.y >= 42)
+        return rgb;
+    vec3 bg = mix(rgb, vec3(0.05, 0.08, 0.06), 0.45);
+    int dx = p.x - 24;
+    int dy = p.y - 22;
+    if (dx >= 0 && dx < 72 && dy >= 0 && dy < 14)
+    {
+        int lx = dx / 2, ly = dy / 2;
+        int ch = lx / 6, col = lx - ch * 6;
+        if (col < 5 && ((badgeRow(ch, ly) >> (4 - col)) & 1) != 0)
+            return mix(bg, vec3(0.35, 1.0, 0.55), 0.70);
+    }
+    return bg;
+}
+#endif
+
+// True 1-Pass cross-resolution directional edge reconstruction (low-res s_samplers[0] -> high-res dst)
+vec4 upscalePixelGSR(ivec2 dstPx, vec2 scaleXY, vec2 srcRcp, float sharpness)
+{
+    vec2 srcCoord = (vec2(dstPx) + 0.5) * scaleXY - 0.5;
+    vec2 base = floor(srcCoord);
+    vec2 pl   = srcCoord - base;
+    vec2 uvC  = (srcCoord + 0.5) * srcRcp;
+    vec2 p0   = (base + 0.5) * srcRcp;
+
+    vec4 center = textureLod(s_samplers[0], uvC, 0.0);
+    vec3 outRGB = center.rgb;
+
+    // 12-tap low-res neighborhood luma (4 center + 8 outer cross taps)
+    float l00  = approxLuma(textureLod(s_samplers[0], p0, 0.0).rgb);
+    float l10  = approxLuma(textureLod(s_samplers[0], p0 + vec2( srcRcp.x,  0.0     ), 0.0).rgb);
+    float l01  = approxLuma(textureLod(s_samplers[0], p0 + vec2( 0.0,       srcRcp.y), 0.0).rgb);
+    float l11  = approxLuma(textureLod(s_samplers[0], p0 + vec2( srcRcp.x,  srcRcp.y), 0.0).rgb);
+
+    float lm10 = approxLuma(textureLod(s_samplers[0], p0 + vec2(-srcRcp.x,  0.0     ), 0.0).rgb);
+    float lm11 = approxLuma(textureLod(s_samplers[0], p0 + vec2(-srcRcp.x,  srcRcp.y), 0.0).rgb);
+    float l0m1 = approxLuma(textureLod(s_samplers[0], p0 + vec2( 0.0,      -srcRcp.y), 0.0).rgb);
+    float l1m1 = approxLuma(textureLod(s_samplers[0], p0 + vec2( srcRcp.x, -srcRcp.y), 0.0).rgb);
+
+    float l20  = approxLuma(textureLod(s_samplers[0], p0 + vec2( 2.0 * srcRcp.x,  0.0     ), 0.0).rgb);
+    float l21  = approxLuma(textureLod(s_samplers[0], p0 + vec2( 2.0 * srcRcp.x,  srcRcp.y), 0.0).rgb);
+    float l02  = approxLuma(textureLod(s_samplers[0], p0 + vec2( 0.0,       2.0 * srcRcp.y), 0.0).rgb);
+    float l12  = approxLuma(textureLod(s_samplers[0], p0 + vec2( srcRcp.x,  2.0 * srcRcp.y), 0.0).rgb);
+
+    float edgeVote = abs(l00 - l01) + abs(l11 - l00) + abs(l10 - l00);
+    if (edgeVote > (4.0 / 255.0))
+    {
+        float minL = min(min(l00, l10), min(l01, l11));
+        float maxL = max(max(l00, l10), max(l01, l11));
+
+        float d1 = l11 - l00;
+        float d2 = l10 - l01;
+        vec2 delta = vec2(d1 + d2, d1 - d2);
+        vec2 dir = delta * inversesqrt(dot(delta, delta) + 3.07574e-5);
+        float aniso = mix(1.0, sharpness, clamp(edgeVote * 4.0, 0.0, 1.0));
+
+        vec2 acc = vec2(0.0);
+        acc += accumTap(pl.x,       pl.y,       l00,  dir, aniso);
+        acc += accumTap(pl.x - 1.0, pl.y,       l10,  dir, aniso);
+        acc += accumTap(pl.x,       pl.y - 1.0, l01,  dir, aniso);
+        acc += accumTap(pl.x - 1.0, pl.y - 1.0, l11,  dir, aniso);
+
+        acc += accumTap(pl.x + 1.0, pl.y,       lm10, dir, aniso);
+        acc += accumTap(pl.x + 1.0, pl.y - 1.0, lm11, dir, aniso);
+        acc += accumTap(pl.x,       pl.y + 1.0, l0m1, dir, aniso);
+        acc += accumTap(pl.x - 1.0, pl.y + 1.0, l1m1, dir, aniso);
+
+        acc += accumTap(pl.x - 2.0, pl.y,       l20,  dir, aniso);
+        acc += accumTap(pl.x - 2.0, pl.y - 1.0, l21,  dir, aniso);
+        acc += accumTap(pl.x,       pl.y - 2.0, l02,  dir, aniso);
+        acc += accumTap(pl.x - 1.0, pl.y - 2.0, l12,  dir, aniso);
+
+        float finalY = clamp(acc.x / max(acc.y, 1e-5), minL, maxL);
+        outRGB = clamp(center.rgb + (finalY - approxLuma(center.rgb)), 0.0, 1.0);
+    }
+
+#if SHOW_GSR_BADGE
+    outRGB = overlayBadge(outRGB, dstPx);
+#endif
+    return vec4(outRGB, center.a);
+}
+
+void main()
+{
+    ivec2 outSize = imageSize(dst);
+    ivec2 basePx  = ivec2(gl_WorkGroupID.xy) * ivec2(32, 24) + ivec2(gl_LocalInvocationID.xy) * 2;
+
+    vec2 srcSize = vec2(textureSize(s_samplers[0], 0));
+    vec2 scaleXY = (kScaleX > 0.0 && kScaleY > 0.0) ? vec2(kScaleX, kScaleY) : (srcSize / vec2(outSize));
+    vec2 srcRcp  = (kSrcNormX > 0.0 && kSrcNormY > 0.0) ? vec2(kSrcNormX, kSrcNormY) : (1.0 / srcSize);
+
+    // Map Steam QAM Sharpness slider (0..5 -> kSharpStrengthScale ~0.05..1.2) to GSR anisotropy 1.3..3.2
+    float sharp = clamp(1.3 + kSharpStrengthScale * 1.6, 1.3, 3.2);
+
+    for (int dy = 0; dy < 2; ++dy)
+    {
+        for (int dx = 0; dx < 2; ++dx)
+        {
+            ivec2 px = basePx + ivec2(dx, dy);
+            if (px.x < outSize.x && px.y < outSize.y)
+            {
+                vec4 col = upscalePixelGSR(px, scaleXY, srcRcp, sharp);
+                imageStore(dst, px, col);
+            }
+        }
+    }
+}

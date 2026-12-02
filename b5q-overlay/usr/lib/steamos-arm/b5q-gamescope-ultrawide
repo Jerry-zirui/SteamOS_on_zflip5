@@ -12,13 +12,16 @@ set -u
 
 export DISPLAY="${DISPLAY:-:0}"
 
-# 5-tier 22:9 golden ladder (100%, 83%, 67%, 58%, 50% of 2640x1080)
+# 8-tier 22:9 golden ladder (100% down to 33.3% of 2640x1080)
 LADDER_MODES=(
   "2640 1080"
   "2200 900"
   "1760 720"
   "1540 630"
   "1320 540"
+  "1176 480"
+  "1056 432"
+  "880 360"
 )
 
 # Wait up to 60s for Gamescope Xwayland :0 to become ready
@@ -119,7 +122,7 @@ watch_display() {
     fi
     DISPLAY="$disp" "${xev_cmd[@]}" 2>/dev/null | while IFS= read -r line; do
       case "$line" in
-        *RRScreenChangeNotify*|*RRNotify*)
+        *RRScreenChangeNotify*)
           "$handler" "$disp"
           ;;
       esac

@@ -2,24 +2,35 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Jerry-zirui (https://github.com/Jerry-zirui/SteamOS_on_zflip5)
 #
-# Idempotently inject Galaxy Z Flip 5's 5-tier 22:9 golden resolution ladder
+# Idempotently inject Galaxy Z Flip 5's 8-tier 22:9 golden resolution ladder
 # into Steam's hardcoded CSystemDisplayManagerStore resolution array so that
 # Settings -> Display -> Maximum Game Resolution and Game Properties -> Game
-# Resolution list all 5 native 22:9 tiers at the top of the dropdown.
+# Resolution list all native 22:9 tiers (2640x1080 down to 880x360) at the top.
 import glob
 import os
 import sys
 
 STEAMUI_DIR = os.path.expanduser("~/.local/share/Steam/steamui")
 ANCHOR = "{width:2040,height:1080}]"
+OLD_PATCHED = (
+    "{width:2040,height:1080}"
+    ",{width:2640,height:1080}"
+    ",{width:2200,height:900}"
+    ",{width:1760,height:720}"
+    ",{width:1540,height:630}"
+    ",{width:1320,height:540}]"
+)
 LADDER = (
     ",{width:2640,height:1080}"
     ",{width:2200,height:900}"
     ",{width:1760,height:720}"
     ",{width:1540,height:630}"
     ",{width:1320,height:540}"
+    ",{width:1176,height:480}"
+    ",{width:1056,height:432}"
+    ",{width:880,height:360}"
 )
-MARKER = "{width:2200,height:900}"
+MARKER = "{width:880,height:360}"
 REPLACEMENT = "{width:2040,height:1080}" + LADDER + "]"
 
 
@@ -34,12 +45,22 @@ def main() -> int:
         except OSError:
             continue
 
-        if MARKER in data:
+        if MARKER in data and "Math.abs(B-W)<.01}" in data:
             return 0
-        if ANCHOR not in data:
+        patched = data
+        if OLD_PATCHED in patched:
+            patched = patched.replace(OLD_PATCHED, REPLACEMENT, 1)
+        elif ANCHOR in patched:
+            patched = patched.replace(ANCHOR, REPLACEMENT, 1)
+        elif MARKER not in patched:
             continue
 
-        patched = data.replace(ANCHOR, REPLACEMENT, 1)
+        # Widen SteamUI's 0.001 aspect-ratio filter to 0.01 so 1176x480 (2.450 vs
+        # 2.444 = 0.22% diff) stays in the top 22:9 list alongside exact 22:9 modes,
+        # while still excluding 21:9 (2.400, 1.8% diff) and 16:9/16:10/4:3 modes.
+        patched = patched.replace("Math.abs(B-W)<.001}", "Math.abs(B-W)<.01}", 1)
+        if patched == data:
+            return 0
         st = os.stat(path)
         tmp = path + ".b5q.tmp"
         try:
