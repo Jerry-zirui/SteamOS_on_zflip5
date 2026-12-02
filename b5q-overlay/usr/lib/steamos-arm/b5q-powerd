@@ -54,8 +54,8 @@ PROFILES = {
         "cpu7_max": 998400,
         "gpu_max": 295000000,
         "refresh": 60,
-        "soft_mc": 55000,
-        "hard_mc": 62000,
+        "soft_mc": 50000,
+        "hard_mc": 56000,
     },
     "balanced": {
         "label": "Balanced",
@@ -64,8 +64,8 @@ PROFILES = {
         "cpu7_max": 1593600,
         "gpu_max": 401000000,
         "refresh": 60,
-        "soft_mc": 62000,
-        "hard_mc": 68000,
+        "soft_mc": 52000,
+        "hard_mc": 58000,
     },
     "turbo": {
         "label": "Turbo",

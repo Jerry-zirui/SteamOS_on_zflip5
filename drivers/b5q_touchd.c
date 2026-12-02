@@ -99,11 +99,13 @@ static bool parse_rot_value(const char *val, enum touch_rotation *out)
 	return false;
 }
 
-static enum touch_rotation detect_gamescope_rotation(void)
+static enum touch_rotation detect_gamescope_rotation(pid_t *pid_out)
 {
 	DIR *d = opendir("/proc");
 	struct dirent *de;
 
+	if (pid_out)
+		*pid_out = -1;
 	if (!d)
 		return ROT_NONE;
 
@@ -130,6 +132,10 @@ static enum touch_rotation detect_gamescope_rotation(void)
 			*nl = '\0';
 		if (strcmp(comm, "gamescope-wl") != 0 && strcmp(comm, "gamescope") != 0)
 			continue;
+
+		pid_t found_pid = (pid_t)strtol(de->d_name, NULL, 10);
+		if (pid_out && found_pid > 0)
+			*pid_out = found_pid;
 
 		n = snprintf(path, sizeof(path), "/proc/%s/cmdline", de->d_name);
 		if (n <= 0 || (size_t)n >= sizeof(path)) {
@@ -744,7 +750,8 @@ int main(int argc, char **argv)
 	s3916_configure_reports(i2c_fd, gpio_fd);
 
 	bool disp_on = read_display_on(dpms_path);
-	enum touch_rotation active_rot = auto_rotate ? detect_gamescope_rotation() : fixed_rot;
+	pid_t gamescope_pid = -1;
+	enum touch_rotation active_rot = auto_rotate ? detect_gamescope_rotation(&gamescope_pid) : fixed_rot;
 	struct timespec last_rot_check = { 0, 0 };
 	clock_gettime(CLOCK_MONOTONIC, &last_rot_check);
 
@@ -764,8 +771,8 @@ int main(int argc, char **argv)
 	uint16_t plen = 0;
 
 	while (!g_stop) {
-		/* Sleep in kernel until next falling edge on GPIO 19 or 100ms DPMS check */
-		int pr = poll(&pfd, 1, 100);
+		/* Sleep in kernel until next falling edge on GPIO 19 or 1000ms DPMS/PID check */
+		int pr = poll(&pfd, 1, 1000);
 		bool got_irq = false;
 		if (pr > 0 && (pfd.revents & POLLIN)) {
 			got_irq = true;
@@ -779,15 +786,16 @@ int main(int argc, char **argv)
 		if (auto_rotate) {
 			struct timespec now;
 			clock_gettime(CLOCK_MONOTONIC, &now);
-			if (now.tv_sec > last_rot_check.tv_sec ||
-			    (now.tv_sec == last_rot_check.tv_sec && now.tv_nsec - last_rot_check.tv_nsec >= 1000000000L)) {
+			if (now.tv_sec - last_rot_check.tv_sec >= 2) {
 				last_rot_check = now;
-				enum touch_rotation new_rot = detect_gamescope_rotation();
-				if (new_rot != active_rot) {
-					release_all_slots(ufd, &st);
-					active_rot = new_rot;
-					fprintf(stderr, "[b5q-touchd] touch rotation -> %s\n", rot_name(active_rot));
-					fflush(stderr);
+				if (gamescope_pid <= 0 || kill(gamescope_pid, 0) != 0) {
+					enum touch_rotation new_rot = detect_gamescope_rotation(&gamescope_pid);
+					if (new_rot != active_rot) {
+						release_all_slots(ufd, &st);
+						active_rot = new_rot;
+						fprintf(stderr, "[b5q-touchd] touch rotation -> %s\n", rot_name(active_rot));
+						fflush(stderr);
+					}
 				}
 			}
 		}
