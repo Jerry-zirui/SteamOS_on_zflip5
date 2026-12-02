@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Jerry-zirui (https://github.com/Jerry-zirui/SteamOS_on_zflip5)
 #
-# Keep Gamescope Xwayland #0 in exact 22:9 ultrawide (1760x720 -> 1.5x to 2640x1080)
+# Keep Gamescope Xwayland #0 in native 22:9 ultrawide (2640x1080)
 # when Steam tries to revert DISPLAY=:0 back to 16:9 1920x1080.
 set -u
 
@@ -17,9 +17,9 @@ done
 enforce_ultrawide() {
   local cur_res
   cur_res="$(xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')"
-  if [[ "$cur_res" == "1920x1080" || "$cur_res" == "2640x1080" ]]; then
+  if [[ "$cur_res" == "1920x1080" ]]; then
     xprop -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
-      -set GAMESCOPE_XWAYLAND_MODE_CONTROL "0, 1760, 720, 1" >/dev/null 2>&1 || true
+      -set GAMESCOPE_XWAYLAND_MODE_CONTROL "0, 2640, 1080, 1" >/dev/null 2>&1 || true
   fi
 }
 
