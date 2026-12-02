@@ -128,17 +128,14 @@ def alsa_all_closed() -> bool:
     return True
 
 
-def pipewire_stop(stop: bool) -> bool:
+def alsa_card_sleep(sleep: bool) -> bool:
+    """Switch PipeWire ALSA card profile off/HiFi so ALSA PCM closes without breaking clients."""
     pw = steam_user()
-    if not pw:
+    if not pw or not os.path.exists(f"/run/user/{pw.pw_uid}/pulse/native"):
         return False
-    action = "stop" if stop else "start"
-    units = (
-        ("wireplumber.service", "pipewire-pulse.socket", "pipewire-pulse.service", "pipewire.socket", "pipewire.service")
-        if stop
-        else ("pipewire.socket", "pipewire-pulse.socket", "pipewire.service", "pipewire-pulse.service", "wireplumber.service")
-    )
-    return run("systemctl", f"--machine={pw.pw_name}@.host", "--user", action, *units, timeout=10) == 0
+    profile = "off" if sleep else "HiFi"
+    as_user("pactl", "set-card-profile", "alsa_card.platform-sound", profile)
+    return True
 
 
 def game_pids() -> list[int]:
@@ -253,9 +250,9 @@ def main() -> int:
             if run("rmmod", "hci_uart", timeout=10) == 0:
                 hci_unloaded = True
 
-        # Stop PipeWire/WirePlumber so ALSA Primary MI2S PCM closes immediately
-        # (tfa_dev_stop), allowing ADSP -> CXSD -> AOSD hardware deep sleep.
-        audio_suspended = pipewire_stop(True)
+        # Switch PipeWire ALSA card profile to off so Primary MI2S PCM closes immediately
+        # (tfa_dev_stop -> ADSP -> CXSD -> AOSD) without severing Steam/game audio clients.
+        audio_suspended = alsa_card_sleep(True)
         end = time.monotonic() + 2.0
         while time.monotonic() < end and not alsa_all_closed():
             time.sleep(0.1)
@@ -290,7 +287,7 @@ def main() -> int:
                 wr(br, val)
 
         if audio_suspended:
-            pipewire_stop(False)
+            alsa_card_sleep(False)
 
         if touch_stopped:
             run("systemctl", "start", "b5q-touchd.service")
