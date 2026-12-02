@@ -88,6 +88,27 @@ static unsigned int s6e3fac_b5q_get_vrefresh(struct s6e3fac_b5q *ctx)
 	return drm_mode_vrefresh(&crtc_state->mode) <= 75 ? 60 : 120;
 }
 
+static unsigned int lfd_min_60 = 24;
+module_param(lfd_min_60, uint, 0644);
+MODULE_PARM_DESC(lfd_min_60, "LTPO LFD minimum refresh in Hz when in 60 Hz mode (10/15/20/24/30/40/60; default 24)");
+
+static u8 s6e3fac_lfd_code(unsigned int hz)
+{
+	if (hz <= 10)
+		return 0x0B;
+	if (hz <= 15)
+		return 0x07;
+	if (hz <= 20)
+		return 0x05;
+	if (hz <= 24)
+		return 0x04;
+	if (hz <= 30)
+		return 0x03;
+	if (hz <= 40)
+		return 0x02;
+	return 0x01;
+}
+
 static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 {
 	struct mipi_dsi_device *dsi = ctx->dsi;
@@ -95,9 +116,11 @@ static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 	struct drm_dsc_picture_parameter_set pps;
 	unsigned int vrefresh = s6e3fac_b5q_get_vrefresh(ctx);
 	u8 te_sel = (vrefresh == 60) ? 0x03 : 0x01;
-	u8 lfd = (vrefresh == 60) ? 0x01 : 0x00;
+	u8 lfd_max = (vrefresh == 60) ? 0x01 : 0x00;
+	u8 lfd_min = (vrefresh == 60) ? s6e3fac_lfd_code(lfd_min_60) : 0x00;
 	u8 te_cmd[4] = { 0xB9, 0x61, 0x00, te_sel };
-	u8 lfd_cmd[3] = { 0xBD, 0x00, lfd };
+	u8 lfd_max_cmd[3] = { 0xBD, 0x00, lfd_max };
+	u8 lfd_min_cmd[3] = { 0xBD, 0x00, lfd_min };
 	u16 br = ctx->panel.backlight ? ctx->panel.backlight->props.brightness : 1024;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
@@ -215,7 +238,7 @@ static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 
 	/* LFD MAX (120Hz: 0x0000, 60Hz: 0x0001) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x1F, 0xBD);
-	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, lfd_cmd, sizeof(lfd_cmd));
+	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, lfd_max_cmd, sizeof(lfd_max_cmd));
 
 	/* VRR TH */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x07, 0xBD);
@@ -223,15 +246,21 @@ static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x11, 0xBD);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD, 0x10);
 
-	/* LFD MIN (120Hz: 0x0000, 60Hz: 0x0001) */
+	/* LFD MIN (120Hz: 0x0000, 60Hz: lfd_min_60 default 24Hz = 0x0004) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x14, 0xBD);
-	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, lfd_cmd, sizeof(lfd_cmd));
+	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, lfd_min_cmd, sizeof(lfd_min_cmd));
 
-	/* Frame insertion (identical for LFDMIN 120 and LFDMIN 60) */
+	/* Frame insertion (stock .dat: LFDMAX 60 w/ LFDMIN<60 allows step-down vs fixed 60/120) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x7B, 0xBD);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD,
-				     0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01,
-				     0x00, 0x01, 0x02, 0x00, 0x00, 0x00);
+	if (vrefresh == 60 && lfd_min > 0x01) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD,
+					     0x01, 0x00, 0x0B, 0x00, 0x0B, 0x00, 0x0B,
+					     0x00, 0x0B, 0x02, 0x00, 0x00, 0x00);
+	} else {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD,
+					     0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01,
+					     0x00, 0x01, 0x02, 0x00, 0x00, 0x00);
+	}
 
 	/* TE_FRAME_SEL (120Hz: 0x01, 60Hz: 0x03) */
 	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, te_cmd, sizeof(te_cmd));
@@ -284,8 +313,8 @@ static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	if (!dsi_ctx.accum_err)
-		dev_info(&dsi->dev, "S6E3FAC initialized at %u Hz (LFD=0x%02x, TE=0x%02x)\n",
-			 vrefresh, lfd, te_sel);
+		dev_info(&dsi->dev, "S6E3FAC initialized at %u Hz (LFD_MAX=0x%02x, LFD_MIN=0x%02x, TE=0x%02x)\n",
+			 vrefresh, lfd_max, lfd_min, te_sel);
 	return dsi_ctx.accum_err;
 }
 

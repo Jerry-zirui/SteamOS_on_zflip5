@@ -15,7 +15,7 @@ IMG="$OUT/recovery_b5q_steamos.img"
 MKBOOT=/root/work/mkbootimg_v2.py
 PART=/dev/sda23
 
-CMDLINE="console=tty0 fbcon=font:TER16x32 clk_ignore_unused pd_ignore_unused pcie_aspm.policy=powersave cpuidle.governor=teo initcall_blacklist=msg_init,of_platform_sync_state_init,icc_sync_state,regulator_init_complete"
+CMDLINE="console=tty0 fbcon=font:TER16x32 clk_ignore_unused pd_ignore_unused pcie_aspm.policy=powersupersave cpuidle.governor=teo initcall_blacklist=msg_init,of_platform_sync_state_init,icc_sync_state,regulator_init_complete"
 
 DO_FLASH=0
 [ "${1:-}" = "--flash" ] && DO_FLASH=1
