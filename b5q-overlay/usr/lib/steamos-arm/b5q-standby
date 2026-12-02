@@ -270,18 +270,8 @@ def main() -> int:
         a1 = aosd_count()
         log(f"resumed from s2idle ok={ok} after {dt:.1f}s (batt {b0}% -> {battery_pct()}%, aosd {a0} -> {a1})")
     finally:
-        # Restore Bluetooth UART + public address 02:B5:73:10:00:02
-        if hci_unloaded:
-            run("modprobe", "hci_uart", timeout=10)
-            for _ in range(20):
-                if os.path.isdir("/sys/class/bluetooth/hci0"):
-                    break
-                time.sleep(0.1)
-        if bt_stopped:
-            run("systemctl", "start", "bluetooth.service", timeout=10)
-            if os.path.exists("/usr/lib/steamos-arm/b5q-bt-power"):
-                run("/bin/bash", "/usr/lib/steamos-arm/b5q-bt-power", timeout=8)
-
+        # Restore backlight and ALSA HiFi profile IMMEDIATELY on wake (before slow BT reload)
+        # so wake animation video/audio and screen respond with zero delay.
         for br, val in saved_bl.items():
             if val:
                 wr(br, val)
@@ -297,6 +287,18 @@ def main() -> int:
                 os.kill(pid, signal.SIGCONT)
             except OSError:
                 pass
+
+        # Restore Bluetooth UART + public address 02:B5:73:10:00:02
+        if hci_unloaded:
+            run("modprobe", "hci_uart", timeout=10)
+            for _ in range(20):
+                if os.path.isdir("/sys/class/bluetooth/hci0"):
+                    break
+                time.sleep(0.1)
+        if bt_stopped:
+            run("systemctl", "start", "bluetooth.service", timeout=10)
+            if os.path.exists("/usr/lib/steamos-arm/b5q-bt-power"):
+                run("/bin/bash", "/usr/lib/steamos-arm/b5q-bt-power", timeout=8)
 
         # Re-apply active b5q-powerd profile & runtime PM caps cleanly
         run("systemctl", "kill", "-s", "HUP", "b5q-powerd.service")
