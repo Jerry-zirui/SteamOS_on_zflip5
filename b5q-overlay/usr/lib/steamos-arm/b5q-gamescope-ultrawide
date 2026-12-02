@@ -42,23 +42,41 @@ inject_ladder() {
     hz=60
   fi
 
-  local entry fallback
+  local entry fallback line mode_hz existing
   for entry in "${LADDER_MODES[@]}"; do
     read -r w h <<<"$entry"
     name="${w}x${h}"
     fallback="${name}_b5q"
-    # If native WxH is attached, drop any fallback copy and move on
-    if grep -qE "^[[:space:]]+${name}[[:space:]]" <<<"$xr"; then
+
+    # Check if native WxH or fallback WxH_b5q is already attached
+    if line="$(grep -E "^[[:space:]]+${name}[[:space:]]" <<<"$xr" | head -n1)" && [[ -n "$line" ]]; then
       if grep -qE "^[[:space:]]+${fallback}[[:space:]]" <<<"$xr"; then
         DISPLAY="$disp" xrandr --delmode "$out" "$fallback" >/dev/null 2>&1 || true
         DISPLAY="$disp" xrandr --rmmode "$fallback" >/dev/null 2>&1 || true
       fi
-      continue
+      # Never touch an active (*) or preferred (+) built-in mode; only update our
+      # inactive custom modes if the display refresh rate changed (e.g. 60 -> 120 Hz).
+      if [[ "$line" == *"*"* || "$line" == *"+"* ]]; then
+        continue
+      fi
+      mode_hz="$(awk '{gsub(/[^0-9.]/, "", $2); print int($2 + 0.5)}' <<<"$line")"
+      if [[ -n "$mode_hz" && "$((mode_hz - hz))" -ge -2 && "$((mode_hz - hz))" -le 2 ]]; then
+        continue
+      fi
+      DISPLAY="$disp" xrandr --delmode "$out" "$name" >/dev/null 2>&1 || true
+      DISPLAY="$disp" xrandr --rmmode "$name" >/dev/null 2>&1 || true
+    elif line="$(grep -E "^[[:space:]]+${fallback}[[:space:]]" <<<"$xr" | head -n1)" && [[ -n "$line" ]]; then
+      if [[ "$line" == *"*"* ]]; then
+        continue
+      fi
+      mode_hz="$(awk '{gsub(/[^0-9.]/, "", $2); print int($2 + 0.5)}' <<<"$line")"
+      if [[ -n "$mode_hz" && "$((mode_hz - hz))" -ge -2 && "$((mode_hz - hz))" -le 2 ]]; then
+        continue
+      fi
+      DISPLAY="$disp" xrandr --delmode "$out" "$fallback" >/dev/null 2>&1 || true
+      DISPLAY="$disp" xrandr --rmmode "$fallback" >/dev/null 2>&1 || true
     fi
-    # Skip if fallback copy is already attached
-    if grep -qE "^[[:space:]]+${fallback}[[:space:]]" <<<"$xr"; then
-      continue
-    fi
+
     htot=$((w + 80))
     vtot=$((h + 40))
     pclk="$(awk -v ht="$htot" -v vt="$vtot" -v r="$hz" 'BEGIN{printf "%.3f", ht * vt * r / 1000000.0}')"
