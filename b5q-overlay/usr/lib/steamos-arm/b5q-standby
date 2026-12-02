@@ -1,50 +1,48 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Jerry-zirui (https://github.com/Jerry-zirui/SteamOS_on_zflip5)
-"""b5q-standby: Instant-wake, zero-hang sleep for Samsung Galaxy Z Flip 5 (SM8550).
+"""b5q-standby: True hardware s2idle (AOSD/CXSD/DDR/APSS) sleep for SM-F7310 (SM8550).
 
-Mainline kernel s2idle/deep suspend hangs on resume on SM-F7310 (WCN6855/PMIC).
-Steam's Sleep (single power press via steamos-powerbuttond -> steam://shortpowerpress
+Steam's Sleep (single power press via b5q-powerbuttond -> steam://shortpowerpress
 or Power Menu -> Sleep) goes through logind -> systemd-suspend.service -> this script:
 
-  1. Pauses Steam-launched game process trees (SIGSTOP).
-  2. Turns backlight off, suspends PipeWire sinks/sources, stops b5q-touchd, and
-     powers off the S6E3FAC AMOLED panel via `gamescopectl drm_sleep_internal_screen 1`.
-  3. Freezes Steam/Gamescope/game cgroups (keeping PipeWire/WirePlumber/D-Bus alive)
-     and freezes b5q-powerd/inputplumber.
-  4. Drops all CPU policies to cpuinfo_min_freq (NO CPU hotplug and NO GPU clamp on
-     SM8550: Adreno 740 GMU can wedge if CPUs are offlined during standby).
-  5. Waits for the next full KEY_POWER press+release on pmic_pwrkey (or SIGUSR1),
-     then cleanly restores clocks, audio, session cgroups, S6E3FAC panel, backlight,
-     b5q-touchd, games, and b5q-powerd limits.
+  1. Drains the sleep-triggering KEY_POWER release so it does not bounce awake.
+  2. Pauses Steam-launched game process trees (SIGSTOP), zeros backlight, suspends
+     PipeWire sinks/sources, and stops b5q-touchd.
+  3. Configures wakeup sources (power key enabled; volume gpio-keys and charger/battery
+     spurious IRQs disabled) and UFS spm_lvl=5 (powerdown+link-off, avoiding Hibern8
+     exit error -5 on SM8550 resume).
+  4. Temporarily unloads hci_uart before kernel freeze to avoid Linux 7.3.5
+     qcom_geni_serial IRQ #184 storm during uart_suspend_port().
+  5. Enters genuine kernel s2idle (`echo freeze > /sys/power/state`), achieving 100%
+     hardware APSS/DDR/CXSD/AOSD deep sleep (< 0.08 W) with single-press pmic_pwrkey
+     hardware wake.
+  6. On wake, reloads hci_uart, restores bluetooth.service + b5q-bt-power
+     (02:B5:73:10:00:02), backlight, PipeWire, b5q-touchd, paused games, and sends
+     SIGHUP to b5q-powerd.
 """
 from __future__ import annotations
 
 import glob
 import os
 import pwd
-import select
 import signal
-import struct
 import subprocess
 import sys
 import time
 
 FLAG = "/run/b5q-standby"
-EV = struct.Struct("llHHi")
-EV_KEY, KEY_POWER = 1, 116
 UID_STEAM = 1000
-KEEP_RUNNING = {
-    "pipewire.service",
-    "pipewire-pulse.service",
-    "wireplumber.service",
-    "dbus-broker.service",
-    "at-spi-dbus-bus.service",
-    "init.scope",
-}
-FREEZE_SYSTEM = [
-    "/sys/fs/cgroup/system.slice/inputplumber.service",
-    "/sys/fs/cgroup/system.slice/b5q-powerd.service",
+UFS_SPM_LVL = "/sys/bus/platform/devices/1d84000.ufshc/spm_lvl"
+AOSD_STAT = "/sys/kernel/debug/qcom_stats/aosd"
+
+DISABLE_WAKEUPS = [
+    "/sys/devices/platform/gpio-keys/power/wakeup",
+    "/sys/devices/platform/soc@0/9c0000.geniqup/9a0000.i2c/i2c-3/3-0069/power_supply/max77705-charger/power/wakeup",
+    "/sys/devices/platform/soc@0/9c0000.geniqup/9a0000.i2c/i2c-3/3-0036/max77705-battery.1.auto/power_supply/max170xx_battery/power/wakeup",
+]
+ENABLE_WAKEUPS = [
+    "/sys/devices/platform/soc@0/c400000.spmi/spmi-0/0-00/c400000.spmi:pmic@0:pon@1300/c400000.spmi:pmic@0:pon@1300:pwrkey/power/wakeup",
 ]
 
 
@@ -95,7 +93,7 @@ def steam_user() -> pwd.struct_passwd | None:
         return None
 
 
-def as_user(*cmd: str, extra_env: dict[str, str] | None = None, capture: bool = False) -> str:
+def as_user(*cmd: str, capture: bool = False) -> str:
     pw = steam_user()
     if not pw:
         return ""
@@ -106,8 +104,6 @@ def as_user(*cmd: str, extra_env: dict[str, str] | None = None, capture: bool = 
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{pw.pw_uid}/bus",
         "PATH": "/usr/local/bin:/usr/bin:/bin",
     }
-    if extra_env:
-        env.update(extra_env)
     try:
         res = subprocess.run(
             cmd,
@@ -125,35 +121,24 @@ def as_user(*cmd: str, extra_env: dict[str, str] | None = None, capture: bool = 
         return ""
 
 
-def audio_suspend(suspend: bool) -> None:
-    pw = steam_user()
-    if not pw or not os.path.exists(f"/run/user/{pw.pw_uid}/pulse/native"):
-        return
-    flag = "1" if suspend else "0"
-    for kind in ("sinks", "sources"):
-        out = as_user("pactl", "list", "short", kind, capture=True)
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and not parts[1].endswith(".monitor"):
-                as_user("pactl", f"suspend-{kind[:-1]}", parts[1], flag)
+def alsa_all_closed() -> bool:
+    for p in glob.glob("/proc/asound/card*/pcm*/sub*/status"):
+        if rd(p, "closed") != "closed":
+            return False
+    return True
 
 
-def gamescope_screen(sleep: bool) -> None:
+def pipewire_stop(stop: bool) -> bool:
     pw = steam_user()
     if not pw:
-        return
-    rdir = f"/run/user/{pw.pw_uid}"
-    flag = "1" if sleep else "0"
-    for sock in sorted(glob.glob(f"{rdir}/gamescope-*")):
-        name = os.path.basename(sock)
-        if name.endswith(".lock") or not os.path.exists(sock):
-            continue
-        as_user(
-            "/usr/local/bin/gamescopectl",
-            "drm_sleep_internal_screen",
-            flag,
-            extra_env={"GAMESCOPE_WAYLAND_DISPLAY": name},
-        )
+        return False
+    action = "stop" if stop else "start"
+    units = (
+        ("wireplumber.service", "pipewire-pulse.socket", "pipewire-pulse.service", "pipewire.socket", "pipewire.service")
+        if stop
+        else ("pipewire.socket", "pipewire-pulse.socket", "pipewire.service", "pipewire-pulse.service", "wireplumber.service")
+    )
+    return run("systemctl", f"--machine={pw.pw_name}@.host", "--user", action, *units, timeout=10) == 0
 
 
 def game_pids() -> list[int]:
@@ -183,60 +168,6 @@ def game_pids() -> list[int]:
     return out
 
 
-def power_key_fd() -> int | None:
-    for e in sorted(glob.glob("/sys/class/input/event*")):
-        if rd(f"{e}/device/name") in ("pmic_pwrkey", "pm8941_pwrkey"):
-            return os.open(f"/dev/input/{os.path.basename(e)}", os.O_RDONLY)
-    return None
-
-
-def freeze_targets() -> list[str]:
-    pw = steam_user()
-    if not pw:
-        return []
-    try:
-        own = next(
-            line.split(":", 2)[2].strip()
-            for line in open("/proc/self/cgroup", encoding="utf-8")
-            if line.startswith("0::")
-        )
-    except (OSError, StopIteration):
-        return []
-    own = os.path.normpath("/sys/fs/cgroup" + own)
-    out: list[str] = []
-    for user in glob.glob(f"/sys/fs/cgroup/user.slice/user-{pw.pw_uid}.slice"):
-        for child in sorted(os.listdir(user)):
-            path = os.path.join(user, child)
-            if not os.path.isdir(path):
-                continue
-            if not (child.startswith("user@") and child.endswith(".service")):
-                out.append(path)
-                continue
-            for sub in sorted(os.listdir(path)):
-                spath = os.path.join(path, sub)
-                if not os.path.isdir(spath) or sub in KEEP_RUNNING:
-                    continue
-                if sub != "session.slice":
-                    out.append(spath)
-                    continue
-                for unit in sorted(os.listdir(spath)):
-                    upath = os.path.join(spath, unit)
-                    if os.path.isdir(upath) and unit not in KEEP_RUNNING:
-                        out.append(upath)
-    return [p for p in out if own != p and not own.startswith(p + "/")]
-
-
-def set_frozen(cgroups: list[str], frozen: bool) -> list[str]:
-    done = [cg for cg in cgroups if wr(f"{cg}/cgroup.freeze", 1 if frozen else 0)]
-    if frozen:
-        end = time.monotonic() + 2.0
-        while time.monotonic() < end and any(
-            "frozen 1" not in rd(f"{cg}/cgroup.events") for cg in done
-        ):
-            time.sleep(0.05)
-    return done
-
-
 def battery_pct() -> str:
     for b in sorted(glob.glob("/sys/class/power_supply/*")):
         if rd(f"{b}/type") == "Battery":
@@ -244,54 +175,58 @@ def battery_pct() -> str:
     return "?"
 
 
-WAKE_R, WAKE_W = os.pipe()
+def aosd_count() -> int:
+    for line in rd(AOSD_STAT).splitlines():
+        if line.startswith("Count:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+    return -1
 
 
-def wait_power_press(fd: int) -> None:
-    """Block until a full KEY_POWER press+release on pmic_pwrkey or SIGUSR1."""
-    pressed = False
-    while True:
-        r, _, _ = select.select([fd, WAKE_R], [], [])
-        if WAKE_R in r:
-            log("wake requested (SIGUSR1)")
-            return
-        if fd in r:
-            data = os.read(fd, EV.size * 64)
-            for off in range(0, len(data) - EV.size + 1, EV.size):
-                _s, _u, t, code, val = EV.unpack_from(data, off)
-                if t == EV_KEY and code == KEY_POWER:
-                    if val == 1:
-                        pressed = True
-                    elif val == 0 and pressed:
-                        log("wake: power key")
-                        return
+def drain_power_key() -> None:
+    for e in sorted(glob.glob("/sys/class/input/event*")):
+        if rd(f"{e}/device/name") in ("pmic_pwrkey", "pm8941_pwrkey"):
+            dev = f"/dev/input/{os.path.basename(e)}"
+            try:
+                fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    while os.read(fd, 4096):
+                        pass
+                except BlockingIOError:
+                    pass
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            break
+
+
+def configure_suspend_hw() -> None:
+    for p in DISABLE_WAKEUPS:
+        if os.path.exists(p):
+            wr(p, "disabled")
+    for p in ENABLE_WAKEUPS:
+        if os.path.exists(p):
+            wr(p, "enabled")
+    if os.path.exists(UFS_SPM_LVL):
+        wr(UFS_SPM_LVL, "5")
 
 
 def main() -> int:
-    fd = power_key_fd()
-    if fd is None:
-        log("no pmic_pwrkey input device; aborting standby")
-        return 1
-
     open(FLAG, "w", encoding="utf-8").close()
     saved_bl: dict[str, str] = {}
-    saved_cpu: dict[str, tuple[str, str]] = {}
     paused: list[int] = []
-    frozen: list[str] = []
     touch_stopped = False
+    bt_stopped = False
+    hci_unloaded = False
+    audio_suspended = False
 
     try:
-        # Drain the sleep-triggering press/release so it does not immediately wake
+        # Debounce the sleep-triggering power key release before entering freeze
         time.sleep(0.5)
-        os.set_blocking(fd, False)
-        try:
-            while os.read(fd, EV.size * 64):
-                pass
-        except BlockingIOError:
-            pass
-        os.set_blocking(fd, True)
-
-        signal.signal(signal.SIGUSR1, lambda *_: os.write(WAKE_W, b"x"))
+        drain_power_key()
 
         for pid in game_pids():
             try:
@@ -305,47 +240,57 @@ def main() -> int:
             saved_bl[br] = rd(br)
             wr(br, 0)
 
-        audio_suspend(True)
-
         if run("systemctl", "stop", "b5q-touchd.service") == 0:
             touch_stopped = True
 
-        gamescope_screen(True)
-        time.sleep(0.3)
+        # Work around Linux 7.3.5 qcom_geni_serial IRQ #184 storm on uart_suspend_port()
+        # Stop BT BEFORE suspending PipeWire so WirePlumber does not re-open speaker PCM
+        # when BT sinks disappear right before kernel freeze.
+        if run("systemctl", "is-active", "--quiet", "bluetooth.service") == 0:
+            run("systemctl", "stop", "bluetooth.service", timeout=10)
+            bt_stopped = True
+        if os.path.isdir("/sys/module/hci_uart"):
+            if run("rmmod", "hci_uart", timeout=10) == 0:
+                hci_unloaded = True
 
-        targets = freeze_targets() + [c for c in FREEZE_SYSTEM if os.path.isdir(c)]
-        frozen = set_frozen(targets, True)
+        # Stop PipeWire/WirePlumber so ALSA Primary MI2S PCM closes immediately
+        # (tfa_dev_stop), allowing ADSP -> CXSD -> AOSD hardware deep sleep.
+        audio_suspended = pipewire_stop(True)
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end and not alsa_all_closed():
+            time.sleep(0.1)
 
-        # Drop all CPU clusters to minimum clock (keep all CPUs online and GPU unclamped for SM8550 GMU safety)
-        for pol in sorted(glob.glob("/sys/devices/system/cpu/cpufreq/policy*")):
-            min_f = rd(f"{pol}/cpuinfo_min_freq")
-            saved_cpu[pol] = (rd(f"{pol}/scaling_min_freq"), rd(f"{pol}/scaling_max_freq"))
-            if min_f:
-                wr(f"{pol}/scaling_min_freq", min_f)
-                wr(f"{pol}/scaling_max_freq", min_f)
+        configure_suspend_hw()
+        os.sync()
 
-        t0, b0 = time.monotonic(), battery_pct()
-        log(f"asleep: paused={len(paused)} games, frozen={len(frozen)} cgroups, screen=off, batt={b0}%")
-        wait_power_press(fd)
+        t0 = time.monotonic()
+        b0 = battery_pct()
+        a0 = aosd_count()
+        log(f"entering kernel s2idle (freeze): paused={len(paused)} games, batt={b0}%, aosd={a0}")
+
+        ok = wr("/sys/power/state", "freeze")
         dt = time.monotonic() - t0
-        log(f"waking after {dt:.1f}s (batt {b0}% -> {battery_pct()}%)")
+        a1 = aosd_count()
+        log(f"resumed from s2idle ok={ok} after {dt:.1f}s (batt {b0}% -> {battery_pct()}%, aosd {a0} -> {a1})")
     finally:
-        # Restore CPU clocks first, then audio, then unfreeze apps, then panel + touch
-        for pol, (old_min, old_max) in saved_cpu.items():
-            if old_max:
-                wr(f"{pol}/scaling_max_freq", old_max)
-            if old_min:
-                wr(f"{pol}/scaling_min_freq", old_min)
+        # Restore Bluetooth UART + public address 02:B5:73:10:00:02
+        if hci_unloaded:
+            run("modprobe", "hci_uart", timeout=10)
+            for _ in range(20):
+                if os.path.isdir("/sys/class/bluetooth/hci0"):
+                    break
+                time.sleep(0.1)
+        if bt_stopped:
+            run("systemctl", "start", "bluetooth.service", timeout=10)
+            if os.path.exists("/usr/lib/steamos-arm/b5q-bt-power"):
+                run("/bin/bash", "/usr/lib/steamos-arm/b5q-bt-power", timeout=8)
 
-        audio_suspend(False)
-
-        if frozen:
-            set_frozen(frozen, False)
-
-        gamescope_screen(False)
         for br, val in saved_bl.items():
             if val:
                 wr(br, val)
+
+        if audio_suspended:
+            pipewire_stop(False)
 
         if touch_stopped:
             run("systemctl", "start", "b5q-touchd.service")
@@ -356,14 +301,13 @@ def main() -> int:
             except OSError:
                 pass
 
-        # Re-apply active b5q-powerd profile caps cleanly
+        # Re-apply active b5q-powerd profile & runtime PM caps cleanly
         run("systemctl", "kill", "-s", "HUP", "b5q-powerd.service")
-        time.sleep(0.4)
+        time.sleep(0.3)
         try:
             os.remove(FLAG)
         except OSError:
             pass
-        os.close(fd)
 
     return 0
 

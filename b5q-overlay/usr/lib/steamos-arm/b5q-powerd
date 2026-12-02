@@ -245,10 +245,12 @@ STEAM_UCLAMP_MAX = "35.00"
 
 
 def apply_runtime_pm() -> None:
-    """Enable UFS 4.0 aggressive Auto-Hibern8 and PCIe/USB runtime PM."""
+    """Enable UFS 4.0 aggressive Auto-Hibern8, PCIe/USB runtime PM, and clean wakeup policy."""
     targets = [
         ("/sys/bus/platform/devices/1d84000.ufshc/auto_hibern8", "10000"),
+        ("/sys/bus/platform/devices/1d84000.ufshc/spm_lvl", "5"),
         ("/sys/bus/platform/devices/a600000.usb/power/control", "auto"),
+        ("/sys/devices/platform/gpio-keys/power/wakeup", "disabled"),
     ]
     for p in sorted(glob.glob("/sys/bus/pci/devices/0000:*/power/control")):
         targets.append((p, "auto"))
