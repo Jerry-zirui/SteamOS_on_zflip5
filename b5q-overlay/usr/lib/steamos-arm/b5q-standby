@@ -7,19 +7,15 @@ Steam's Sleep (single power press via b5q-powerbuttond -> steam://shortpowerpres
 or Power Menu -> Sleep) goes through logind -> systemd-suspend.service -> this script:
 
   1. Drains the sleep-triggering KEY_POWER release so it does not bounce awake.
-  2. Pauses Steam-launched game process trees (SIGSTOP), zeros backlight, suspends
-     PipeWire sinks/sources, and stops b5q-touchd.
-  3. Configures wakeup sources (power key enabled; volume gpio-keys and charger/battery
-     spurious IRQs disabled) and UFS spm_lvl=5 (powerdown+link-off, avoiding Hibern8
-     exit error -5 on SM8550 resume).
-  4. Temporarily unloads hci_uart before kernel freeze to avoid Linux 7.3.5
-     qcom_geni_serial IRQ #184 storm during uart_suspend_port().
-  5. Enters genuine kernel s2idle (`echo freeze > /sys/power/state`), achieving 100%
-     hardware APSS/DDR/CXSD/AOSD deep sleep (< 0.08 W) with single-press pmic_pwrkey
-     hardware wake.
-  6. On wake, reloads hci_uart, restores bluetooth.service + b5q-bt-power
-     (02:B5:73:10:00:02), backlight, PipeWire, b5q-touchd, paused games, and sends
-     SIGHUP to b5q-powerd.
+  2. Pauses Steam-launched game process trees (SIGSTOP), zeros backlight, stops
+     b5q-touchd, and switches PipeWire's ALSA card profile to `off` so Primary MI2S
+     PCM closes immediately (tfa_dev_stop -> ADSP -> CXSD -> AOSD) without severing
+     Steam or game audio clients.
+  3. Enters genuine kernel s2idle (`echo freeze > /sys/power/state`), achieving 100%
+     hardware APSS/DDR/CXSD/AOSD deep sleep (< 0.08 W) with native Bluetooth UART
+     suspend (fixed via qcom_geni_serial IRQ patch) and single-press pmic_pwrkey wake.
+  4. On wake, immediately restores backlight, ALSA `HiFi` profile, b5q-touchd,
+     paused games, and sends SIGHUP to b5q-powerd.
 """
 from __future__ import annotations
 
@@ -33,17 +29,7 @@ import time
 
 FLAG = "/run/b5q-standby"
 UID_STEAM = 1000
-UFS_SPM_LVL = "/sys/bus/platform/devices/1d84000.ufshc/spm_lvl"
 AOSD_STAT = "/sys/kernel/debug/qcom_stats/aosd"
-
-DISABLE_WAKEUPS = [
-    "/sys/devices/platform/gpio-keys/power/wakeup",
-    "/sys/devices/platform/soc@0/9c0000.geniqup/9a0000.i2c/i2c-3/3-0069/power_supply/max77705-charger/power/wakeup",
-    "/sys/devices/platform/soc@0/9c0000.geniqup/9a0000.i2c/i2c-3/3-0036/max77705-battery.1.auto/power_supply/max170xx_battery/power/wakeup",
-]
-ENABLE_WAKEUPS = [
-    "/sys/devices/platform/soc@0/c400000.spmi/spmi-0/0-00/c400000.spmi:pmic@0:pon@1300/c400000.spmi:pmic@0:pon@1300:pwrkey/power/wakeup",
-]
 
 
 def log(msg: str) -> None:
@@ -200,24 +186,11 @@ def drain_power_key() -> None:
             break
 
 
-def configure_suspend_hw() -> None:
-    for p in DISABLE_WAKEUPS:
-        if os.path.exists(p):
-            wr(p, "disabled")
-    for p in ENABLE_WAKEUPS:
-        if os.path.exists(p):
-            wr(p, "enabled")
-    if os.path.exists(UFS_SPM_LVL):
-        wr(UFS_SPM_LVL, "5")
-
-
 def main() -> int:
     open(FLAG, "w", encoding="utf-8").close()
     saved_bl: dict[str, str] = {}
     paused: list[int] = []
     touch_stopped = False
-    bt_stopped = False
-    hci_unloaded = False
     audio_suspended = False
 
     try:
@@ -240,16 +213,6 @@ def main() -> int:
         if run("systemctl", "stop", "b5q-touchd.service") == 0:
             touch_stopped = True
 
-        # Work around Linux 7.3.5 qcom_geni_serial IRQ #184 storm on uart_suspend_port()
-        # Stop BT BEFORE suspending PipeWire so WirePlumber does not re-open speaker PCM
-        # when BT sinks disappear right before kernel freeze.
-        if run("systemctl", "is-active", "--quiet", "bluetooth.service") == 0:
-            run("systemctl", "stop", "bluetooth.service", timeout=10)
-            bt_stopped = True
-        if os.path.isdir("/sys/module/hci_uart"):
-            if run("rmmod", "hci_uart", timeout=10) == 0:
-                hci_unloaded = True
-
         # Switch PipeWire ALSA card profile to off so Primary MI2S PCM closes immediately
         # (tfa_dev_stop -> ADSP -> CXSD -> AOSD) without severing Steam/game audio clients.
         audio_suspended = alsa_card_sleep(True)
@@ -257,7 +220,6 @@ def main() -> int:
         while time.monotonic() < end and not alsa_all_closed():
             time.sleep(0.1)
 
-        configure_suspend_hw()
         os.sync()
 
         t0 = time.monotonic()
@@ -270,8 +232,7 @@ def main() -> int:
         a1 = aosd_count()
         log(f"resumed from s2idle ok={ok} after {dt:.1f}s (batt {b0}% -> {battery_pct()}%, aosd {a0} -> {a1})")
     finally:
-        # Restore backlight and ALSA HiFi profile IMMEDIATELY on wake (before slow BT reload)
-        # so wake animation video/audio and screen respond with zero delay.
+        # Restore backlight and ALSA HiFi profile immediately on wake
         for br, val in saved_bl.items():
             if val:
                 wr(br, val)
@@ -288,19 +249,7 @@ def main() -> int:
             except OSError:
                 pass
 
-        # Restore Bluetooth UART + public address 02:B5:73:10:00:02
-        if hci_unloaded:
-            run("modprobe", "hci_uart", timeout=10)
-            for _ in range(20):
-                if os.path.isdir("/sys/class/bluetooth/hci0"):
-                    break
-                time.sleep(0.1)
-        if bt_stopped:
-            run("systemctl", "start", "bluetooth.service", timeout=10)
-            if os.path.exists("/usr/lib/steamos-arm/b5q-bt-power"):
-                run("/bin/bash", "/usr/lib/steamos-arm/b5q-bt-power", timeout=8)
-
-        # Re-apply active b5q-powerd profile & runtime PM caps cleanly
+        # Re-apply active b5q-powerd profile caps cleanly
         run("systemctl", "kill", "-s", "HUP", "b5q-powerd.service")
         time.sleep(0.3)
         try:

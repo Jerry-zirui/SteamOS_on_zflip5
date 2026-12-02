@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Jerry-zirui (https://github.com/Jerry-zirui/SteamOS_on_zflip5)
-"""b5q-powerd: Fanless power, thermal & refresh-rate daemon for Samsung Galaxy Z Flip 5.
+"""b5q-powerd: Fanless power & closed-loop TDP daemon for Samsung Galaxy Z Flip 5 (SM8550).
 
 Implements org.steamos_arm.Power on the system D-Bus so steamos-manager
 (via /usr/share/steamos-manager/remotes.d/50-steamos-arm.toml) exposes native
-SteamOS Quick Access controls without any handheld fan/LED daemon (konkrd):
+SteamOS Quick Access controls:
 
-  - PerformanceProfile1  : Silent / Balanced / Turbo
-  - TdpLimit1            : 3 W .. 12 W (f^2.5 nonlinear OPP cap on big/prime CPU & GPU)
+  - PerformanceProfile1  : Silent / Balanced / Turbo (CPU/GPU OPP ceilings)
+  - TdpLimit1            : 3 W .. 12 W
+                           * Discharging: closed-loop watt control via max170xx battery
+                             voltage_now * current_now (2-sample avg, +-0.35 W deadband)
+                           * On charger: smooth open-loop f^2.5 OPP fallback
   - GpuPerformanceLevel1 : auto / manual (220 .. 680 MHz Adreno 740 OPPs)
 
-Also runs a lightweight 2s fanless soft-thermal loop (with 4 C hysteresis) to
-step down CPU/GPU caps smoothly before the SM8550 hits 85-90 C, and switches
-Gamescope target refresh (60 Hz for Silent/Balanced, 120 Hz for Turbo).
+Display refresh rate and FPS limiting (60 Hz / 120 Hz / 40 FPS) are left 100%
+to Steam Quick Access and Gamescope. One-shot Runtime PM / UFS / wakeup setup
+is handled by udev (60-b5q-pm.rules) and cgroup cpu delegation by systemd
+(user@.service.d/10-b5q-delegate.conf).
 """
 from __future__ import annotations
 
@@ -21,9 +25,7 @@ import collections
 import glob
 import json
 import os
-import pwd
 import signal
-import subprocess
 import sys
 
 import gi
@@ -35,17 +37,20 @@ PATH = "/org/steamos_arm/Power"
 IFACE = "com.steampowered.SteamOSManager1."
 STATE_FILE = "/var/lib/b5q-power/state.json"
 REMOTES_BATT = "/etc/steamos-manager/remotes.d/50-steamos-arm-battery.toml"
+STEAM_UCLAMP_PATH = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/session.slice/steam.service/cpu.uclamp.max"
+STEAM_UCLAMP_MAX = "35.00"
 
 TDP_MIN_W = 3
 TDP_MAX_W = 12
+TDP_DEADBAND_W = 0.35
 POWER_EXP = 2.5
-HYSTERESIS_MC = 3000
+HYSTERESIS_MC = 4000
 POLICY0_TDP_FLOOR_KHZ = 787200
 
-# Fanless 7mm smartphone thermal/power curve for Snapdragon 8 Gen 2 (SM8550):
-#   Silent   : ~2.5-3.5 W cool operation (X3 held at 1.0 GHz, GPU 295 MHz, 60 Hz)
-#   Balanced : ~4.0-5.0 W daily gaming/UI (big/prime 1.54/1.59 GHz, GPU 401 MHz, 60 Hz)
-#   Turbo    : full burst / external cooler (2.80/2.96 GHz, GPU 680 MHz, 120 Hz)
+# Fanless SM8550 profiles with relaxed high-temperature thermal safety nets:
+#   Silent   : cool low-power cap (1.11 / 1.17 / 1.00 GHz, GPU 295 MHz; safety 62/70 C)
+#   Balanced : daily gaming sweet spot (1.46 / 1.54 / 1.59 GHz, GPU 348 MHz; safety 72/80 C)
+#   Turbo    : full burst / external cooler (2.02 / 2.80 / 2.96 GHz, GPU 680 MHz; safety 82/88 C)
 PROFILES = {
     "silent": {
         "label": "Silent",
@@ -53,9 +58,8 @@ PROFILES = {
         "cpu3_max": 1171200,
         "cpu7_max": 998400,
         "gpu_max": 295000000,
-        "refresh": 60,
-        "soft_mc": 50000,
-        "hard_mc": 56000,
+        "soft_mc": 62000,
+        "hard_mc": 70000,
     },
     "balanced": {
         "label": "Balanced",
@@ -63,9 +67,8 @@ PROFILES = {
         "cpu3_max": 1536000,
         "cpu7_max": 1593600,
         "gpu_max": 348000000,
-        "refresh": 60,
-        "soft_mc": 52000,
-        "hard_mc": 58000,
+        "soft_mc": 72000,
+        "hard_mc": 80000,
     },
     "turbo": {
         "label": "Turbo",
@@ -73,9 +76,8 @@ PROFILES = {
         "cpu3_max": 2803200,
         "cpu7_max": 2956800,
         "gpu_max": 680000000,
-        "refresh": 120,
-        "soft_mc": 78000,
-        "hard_mc": 84000,
+        "soft_mc": 82000,
+        "hard_mc": 88000,
     },
 }
 
@@ -145,118 +147,86 @@ def read_state() -> dict:
     return {"profile": "balanced", "tdp": None, "gpu_manual_mhz": None}
 
 
-def write_state(st: dict) -> None:
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    tmp = f"{STATE_FILE}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(st, fh, indent=2)
-    os.replace(tmp, STATE_FILE)
+def write_state(state: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, STATE_FILE)
+    except OSError as exc:
+        log(f"failed to save state: {exc}")
+
+
+def avail_ints(path: str) -> list[int]:
+    vals = []
+    for tok in rd(path).split():
+        try:
+            vals.append(int(tok))
+        except ValueError:
+            pass
+    return sorted(set(vals))
+
+
+def snap_le(freqs: list[int], target: int) -> int:
+    if not freqs:
+        return target
+    best = freqs[0]
+    for f in freqs:
+        if f <= target:
+            best = f
+        else:
+            break
+    return best
+
+
+def snap_step_down(freqs: list[int], cur: int, steps: int, floor: int = 0) -> int:
+    if not freqs or steps <= 0:
+        return max(cur, floor)
+    idx = 0
+    for i, f in enumerate(freqs):
+        if f <= cur:
+            idx = i
+    target = freqs[max(0, idx - steps)]
+    if floor > 0 and target < floor:
+        return snap_le(freqs, max(floor, freqs[0]))
+    return target
+
+
+def open_loop_freq(freqs: list[int], ceiling: int, frac: float, floor: int = 0) -> int:
+    """Smooth nonlinear f^2.5 OPP cap bounded by [floor, ceiling] with zero dead-zone."""
+    if not freqs:
+        return ceiling
+    f_lo = max(freqs[0], floor) if floor else freqs[0]
+    f_hi = max(f_lo, snap_le(freqs, ceiling))
+    frac = max(0.0, min(1.0, frac))
+    lo_p = f_lo ** POWER_EXP
+    hi_p = f_hi ** POWER_EXP
+    target = int(round((lo_p + frac * (hi_p - lo_p)) ** (1.0 / POWER_EXP)))
+    return max(snap_le(freqs, f_lo), snap_le(freqs, target))
 
 
 def gpu_dir() -> str | None:
     for d in sorted(glob.glob("/sys/class/devfreq/*")):
-        bn = os.path.basename(d)
-        if "gpu" in bn or "3d00000" in bn:
+        if os.path.exists(f"{d}/available_frequencies") and ("gpu" in d or "3d00000" in d):
             return d
     return None
 
 
-def avail_ints(path: str) -> list[int]:
-    return sorted(int(x) for x in rd(path).split() if x.isdigit())
-
-
-def snap_le(freqs: list[int], target: int) -> int:
-    below = [f for f in freqs if f <= target]
-    return below[-1] if below else freqs[0]
-
-
-def snap_step_down(freqs: list[int], cap: int, steps: int) -> int:
-    idx = 0
-    for i, f in enumerate(freqs):
-        if f <= cap:
-            idx = i
-    return freqs[max(0, idx - steps)]
-
-
-def power_cap_freq(freqs: list[int], frac: float) -> int:
-    top = freqs[-1]
-    lo = (freqs[0] / top) ** POWER_EXP
-    budget = lo + frac * (1.0 - lo)
-    fits = [f for f in freqs if (f / top) ** POWER_EXP <= budget + 1e-9]
-    return fits[-1] if fits else freqs[0]
+def find_battery_dir() -> str | None:
+    for d in sorted(glob.glob("/sys/class/power_supply/*")):
+        if rd(f"{d}/type") == "Battery" and os.path.exists(f"{d}/current_now"):
+            return d
+    return None
 
 
 def find_thermal_zones() -> list[str]:
-    wanted = ("cpu7-top-thermal", "gpuss-0-thermal", "cpuss0-thermal")
-    found = []
-    for tz in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
-        if rd(f"{tz}/type") in wanted:
-            found.append(f"{tz}/temp")
-    return found
-
-
-PANEL_MAX_REFRESH = "/sys/module/panel_samsung_s6e3fac_b5q/parameters/max_refresh"
-
-
-def set_gamescope_refresh(hz: int, nudge: bool = True) -> bool:
-    """Update S6E3FAC DRM max_refresh cap and nudge Gamescope Xwayland :0 to switch live."""
-    wr(PANEL_MAX_REFRESH, hz)
-    if not os.path.exists("/tmp/.X11-unix/X0"):
-        return False
-    try:
-        pw = pwd.getpwnam("steamos")
-    except KeyError:
-        try:
-            pw = pwd.getpwnam("deck")
-        except KeyError:
-            return False
-    env = {
-        "DISPLAY": ":0",
-        "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}",
-        "HOME": pw.pw_dir,
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
-    }
-    atoms = [("GAMESCOPE_DYNAMIC_REFRESH", hz), ("GAMESCOPE_FPS_LIMIT", hz)]
-    if nudge:
-        atoms.append(("GAMESCOPE_DISPLAY_MODE_NUDGE", 1))
-    ok = False
-    for atom, val in atoms:
-        try:
-            res = subprocess.run(
-                ["xprop", "-root", "-f", atom, "32c", "-set", atom, str(val)],
-                env=env,
-                user=pw.pw_uid,
-                group=pw.pw_gid,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-                check=False,
-            )
-            if res.returncode == 0:
-                ok = True
-        except Exception:
-            pass
-    return ok
-
-
-STEAM_SESSION_SUBTREE = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/session.slice/cgroup.subtree_control"
-STEAM_UCLAMP_PATH = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/session.slice/steam.service/cpu.uclamp.max"
-STEAM_UCLAMP_MAX = "35.00"
-
-
-def apply_runtime_pm() -> None:
-    """Enable UFS 4.0 aggressive Auto-Hibern8, PCIe/USB runtime PM, and clean wakeup policy."""
-    targets = [
-        ("/sys/bus/platform/devices/1d84000.ufshc/auto_hibern8", "10000"),
-        ("/sys/bus/platform/devices/1d84000.ufshc/spm_lvl", "5"),
-        ("/sys/bus/platform/devices/a600000.usb/power/control", "auto"),
-        ("/sys/devices/platform/gpio-keys/power/wakeup", "disabled"),
-    ]
-    for p in sorted(glob.glob("/sys/bus/pci/devices/0000:*/power/control")):
-        targets.append((p, "auto"))
-    for path, val in targets:
-        if os.path.exists(path):
-            wr(path, val)
+    zones = []
+    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        t = rd(f"{z}/type")
+        if t.startswith(("cpu", "gpuss", "nspss", "socd")) and os.path.exists(f"{z}/temp"):
+            zones.append(f"{z}/temp")
+    return zones
 
 
 class B5QPower:
@@ -275,20 +245,20 @@ class B5QPower:
             for pol in ("policy0", "policy3", "policy7")
             if os.path.isdir(f"/sys/devices/system/cpu/cpufreq/{pol}")
         }
+        self.max_tdp_steps = max((len(v) for v in self.cpu_freqs.values()), default=12)
+        self.batt_dir = find_battery_dir()
         self.tz_paths = find_thermal_zones()
         self.temp_hist: collections.deque[int] = collections.deque(maxlen=3)
+        self.power_hist: collections.deque[float] = collections.deque(maxlen=2)
         self.thermal_level = 0
-        self.last_refresh_sent: int | None = None
+        self.tdp_step = 0
+        self.closed_loop_active: bool | None = None
         self.steam_uclamp_ino: int | None = None
         self.last_snap = self.snapshot()
-        apply_runtime_pm()
         self.apply_steam_uclamp()
-        self.apply_limits(apply_refresh=True)
+        self.apply_limits()
 
     def apply_steam_uclamp(self) -> None:
-        if not os.path.exists(STEAM_UCLAMP_PATH) and os.path.exists(STEAM_SESSION_SUBTREE):
-            if "cpu" not in rd(STEAM_SESSION_SUBTREE).split():
-                wr(STEAM_SESSION_SUBTREE, "+cpu")
         try:
             st = os.stat(STEAM_UCLAMP_PATH)
         except OSError:
@@ -299,6 +269,21 @@ class B5QPower:
         if wr(STEAM_UCLAMP_PATH, STEAM_UCLAMP_MAX):
             self.steam_uclamp_ino = st.st_ino
             log(f"steam.service cpu.uclamp.max -> {STEAM_UCLAMP_MAX}%")
+
+    def read_battery_discharge_w(self) -> float | None:
+        """Return positive discharge power in watts when discharging, else None (AC/USB)."""
+        if not self.batt_dir:
+            return None
+        if rd(f"{self.batt_dir}/status") != "Discharging":
+            return None
+        try:
+            u_v = int(rd(f"{self.batt_dir}/voltage_now", "0"))
+            u_a = int(rd(f"{self.batt_dir}/current_now", "0"))
+        except ValueError:
+            return None
+        if u_v <= 0 or u_a == 0:
+            return None
+        return abs(u_v * u_a) / 1e12
 
     def max_soc_temp_mc(self) -> int:
         best = 0
@@ -329,77 +314,106 @@ class B5QPower:
                 lvl = 2
             elif t < prof["soft_mc"] - HYSTERESIS_MC:
                 lvl = 0
-        else:  # old == 2
+        else:
             if t < prof["soft_mc"] - HYSTERESIS_MC:
                 lvl = 0
             elif t < prof["hard_mc"] - HYSTERESIS_MC:
                 lvl = 1
         if lvl != old:
             self.thermal_level = lvl
-            log(f"thermal level {old} -> {lvl} (soc_avg={t/1000:.1f}C, profile={self.state['profile']})")
+            log(f"thermal safety level {old} -> {lvl} (soc_avg={t/1000:.1f}C, profile={self.state['profile']})")
             return True
         return False
 
-    def apply_limits(self, apply_refresh: bool = False) -> None:
+    def update_tdp_loop(self) -> bool:
+        """Adjust closed-loop OPP step when discharging with an active TDP cap."""
+        tdp = self.state.get("tdp")
+        if tdp is None or int(tdp) >= TDP_MAX_W:
+            if self.tdp_step != 0 or self.closed_loop_active is not None:
+                self.tdp_step = 0
+                self.power_hist.clear()
+                self.closed_loop_active = None
+                return True
+            return False
+
+        p_w = self.read_battery_discharge_w()
+        if p_w is None:
+            # Plugged into charger: degrade cleanly to open-loop f^2.5 cap
+            changed = (self.closed_loop_active is not False) or (self.tdp_step != 0)
+            if self.closed_loop_active is not False:
+                log(f"tdp {tdp}W -> open-loop fallback (charger connected)")
+            self.closed_loop_active = False
+            self.tdp_step = 0
+            self.power_hist.clear()
+            return changed
+
+        if self.closed_loop_active is not True:
+            self.closed_loop_active = True
+            self.power_hist.clear()
+            log(f"tdp {tdp}W -> closed-loop battery control (max170xx)")
+
+        self.power_hist.append(p_w)
+        p_avg = sum(self.power_hist) / len(self.power_hist)
+        target = float(tdp)
+        old = self.tdp_step
+
+        if p_avg > target + 1.5:
+            self.tdp_step = min(self.max_tdp_steps, self.tdp_step + 2)
+        elif p_avg > target + TDP_DEADBAND_W:
+            self.tdp_step = min(self.max_tdp_steps, self.tdp_step + 1)
+        elif p_avg < target - TDP_DEADBAND_W and self.tdp_step > 0:
+            self.tdp_step = max(0, self.tdp_step - 1)
+
+        if self.tdp_step != old:
+            log(f"tdp loop: P={p_avg:.2f}W target={target:.0f}W step {old} -> {self.tdp_step}")
+            return True
+        return False
+
+    def apply_limits(self) -> None:
         prof = PROFILES[self.state["profile"]]
         tdp = self.state.get("tdp")
-        frac = None
-        if tdp is not None:
-            try:
-                w = float(tdp)
-                if w < TDP_MAX_W:
-                    frac = max(0.0, min(1.0, (w - TDP_MIN_W) / (TDP_MAX_W - TDP_MIN_W)))
-            except (TypeError, ValueError):
-                frac = None
+        tdp_on = tdp is not None and int(tdp) < TDP_MAX_W
+        open_loop_frac: float | None = None
+        if tdp_on and not self.closed_loop_active:
+            open_loop_frac = max(0.0, min(1.0, (float(tdp) - TDP_MIN_W) / (TDP_MAX_W - TDP_MIN_W)))
 
-        little_steps = (0, 1, 2)[self.thermal_level]
-        big_steps = (0, 2, 4)[self.thermal_level]
-        gpu_steps = (0, 1, 2)[self.thermal_level]
+        therm_cpu_steps = (0, 2, 4)[self.thermal_level]
+        therm_gpu_steps = (0, 1, 2)[self.thermal_level]
+        loop_cpu_steps = self.tdp_step if (tdp_on and self.closed_loop_active) else 0
+        loop_gpu_steps = (self.tdp_step // 2) if (tdp_on and self.closed_loop_active) else 0
 
-        # CPU clusters (TDP + thermal step-down apply across all clusters; policy0 keeps UI floor)
-        for pol, key, steps, floor in (
-            ("policy0", "cpu0_max", little_steps, POLICY0_TDP_FLOOR_KHZ),
-            ("policy3", "cpu3_max", big_steps, 0),
-            ("policy7", "cpu7_max", big_steps, 0),
-        ):
+        for pol, key in (("policy0", "cpu0_max"), ("policy3", "cpu3_max"), ("policy7", "cpu7_max")):
             freqs = self.cpu_freqs.get(pol)
             if not freqs:
                 continue
-            cap = snap_le(freqs, prof[key])
-            if frac is not None:
-                tdp_cap = power_cap_freq(freqs, frac)
-                if floor:
-                    tdp_cap = max(tdp_cap, snap_le(freqs, floor))
-                cap = min(cap, tdp_cap)
-            if steps > 0:
-                cap = snap_step_down(freqs, cap, steps)
+            ceiling = snap_le(freqs, prof[key])
+            floor = POLICY0_TDP_FLOOR_KHZ if pol == "policy0" else freqs[0]
+            cap = ceiling
+            if open_loop_frac is not None:
+                cap = open_loop_freq(freqs, ceiling, open_loop_frac, floor=floor)
+            total_steps = therm_cpu_steps + (loop_cpu_steps if pol != "policy0" else loop_cpu_steps // 2)
+            if total_steps > 0:
+                cap = snap_step_down(freqs, cap, total_steps, floor=floor)
             wr(f"/sys/devices/system/cpu/cpufreq/{pol}/scaling_max_freq", cap)
 
-        # Adreno 740 GPU
         if self.gdir and self.gfreqs:
             manual = self.state.get("gpu_manual_mhz")
-            if manual:
-                target = min(self.gfreqs, key=lambda x: abs(x - int(manual) * 1_000_000))
-                if gpu_steps > 0:
-                    target = snap_step_down(self.gfreqs, target, gpu_steps)
-                wr(f"{self.gdir}/max_freq", self.gfreqs[-1])
-                wr(f"{self.gdir}/min_freq", target)
-                wr(f"{self.gdir}/max_freq", target)
+            if manual is not None:
+                f = snap_le(self.gfreqs, int(manual) * 1_000_000)
+                if therm_gpu_steps > 0:
+                    f = snap_step_down(self.gfreqs, f, therm_gpu_steps)
+                wr(f"{self.gdir}/min_freq", f)
+                wr(f"{self.gdir}/max_freq", f)
             else:
-                cap = snap_le(self.gfreqs, prof["gpu_max"])
-                if frac is not None:
-                    cap = min(cap, power_cap_freq(self.gfreqs, frac))
-                if gpu_steps > 0:
-                    cap = snap_step_down(self.gfreqs, cap, gpu_steps)
+                ceiling = snap_le(self.gfreqs, prof["gpu_max"])
+                cap = ceiling
+                if open_loop_frac is not None:
+                    cap = open_loop_freq(self.gfreqs, ceiling, open_loop_frac)
+                total_gpu_steps = therm_gpu_steps + loop_gpu_steps
+                if total_gpu_steps > 0:
+                    cap = snap_step_down(self.gfreqs, cap, total_gpu_steps)
                 wr(f"{self.gdir}/min_freq", self.gfreqs[0])
                 wr(f"{self.gdir}/max_freq", cap)
-
-        if apply_refresh:
-            hz = prof["refresh"]
-            if set_gamescope_refresh(hz, nudge=True):
-                self.last_refresh_sent = hz
-            else:
-                self.last_refresh_sent = None
 
     def values(self) -> dict:
         prof_label = PROFILES[self.state["profile"]]["label"]
@@ -444,18 +458,21 @@ class B5QPower:
     def set(self, _conn, _sender, _path, iface, prop, value):
         short = iface.split(".")[-1]
         v = value.unpack()
-        apply_refresh = False
         if short == "PerformanceProfile1" and prop == "PerformanceProfile":
             key = LABEL_TO_KEY.get(str(v).lower())
             if not key:
                 return False
-            apply_refresh = (key != self.state["profile"])
             self.state["profile"] = key
             self.thermal_level = 0
+            self.tdp_step = 0
             log(f"profile -> {key}")
         elif short == "TdpLimit1" and prop == "TdpLimit":
             w = max(TDP_MIN_W, min(TDP_MAX_W, int(v)))
+            old_w = int(self.state.get("tdp") or TDP_MAX_W)
             self.state["tdp"] = None if w >= TDP_MAX_W else w
+            if w >= TDP_MAX_W or w > old_w:
+                self.tdp_step = 0
+            self.power_hist.clear()
             log(f"tdp -> {w}W")
         elif short == "GpuPerformanceLevel1" and prop == "GpuPerformanceLevel":
             if str(v).lower() == "manual":
@@ -473,7 +490,8 @@ class B5QPower:
             return False
 
         write_state(self.state)
-        self.apply_limits(apply_refresh=apply_refresh)
+        self.update_tdp_loop()
+        self.apply_limits()
         GLib.idle_add(self.announce)
         return True
 
@@ -494,19 +512,15 @@ class B5QPower:
         return False
 
     def tick(self) -> bool:
-        # Once Gamescope X0 appears after boot, apply initial profile refresh once
-        if self.last_refresh_sent is None and os.path.exists("/tmp/.X11-unix/X0"):
-            hz = PROFILES[self.state["profile"]]["refresh"]
-            if set_gamescope_refresh(hz, nudge=False):
-                self.last_refresh_sent = hz
         self.apply_steam_uclamp()
-        if self.update_thermal_level():
-            self.apply_limits(apply_refresh=False)
+        changed = self.update_thermal_level()
+        changed = self.update_tdp_loop() or changed
+        if changed:
+            self.apply_limits()
         return True
 
 
 def main() -> int:
-    # max77705 has no charge_control_end_threshold; ensure stale battery remote is absent
     if os.path.exists(REMOTES_BATT):
         try:
             os.remove(REMOTES_BATT)
@@ -526,13 +540,16 @@ def main() -> int:
         Gio.BusType.SYSTEM, BUS_NAME, Gio.BusNameOwnerFlags.NONE,
         on_bus, None, lambda *_: (log("lost bus name"), loop.quit()),
     )
+
     def on_sighup(*_args) -> bool:
         svc.thermal_level = 0
+        svc.tdp_step = 0
         svc.temp_hist.clear()
-        apply_runtime_pm()
+        svc.power_hist.clear()
         svc.steam_uclamp_ino = None
         svc.apply_steam_uclamp()
-        svc.apply_limits(apply_refresh=False)
+        svc.update_tdp_loop()
+        svc.apply_limits()
         log(f"reapplied limits on SIGHUP (profile={svc.state['profile']})")
         return True
 

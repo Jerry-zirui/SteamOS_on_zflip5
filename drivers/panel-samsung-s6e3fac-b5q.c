@@ -92,8 +92,14 @@ static unsigned int lfd_min_60 = 24;
 module_param(lfd_min_60, uint, 0644);
 MODULE_PARM_DESC(lfd_min_60, "LTPO LFD minimum refresh in Hz when in 60 Hz mode (10/15/20/24/30/40/60; default 24)");
 
-static u8 s6e3fac_lfd_code(unsigned int hz)
+static unsigned int lfd_min_120 = 24;
+module_param(lfd_min_120, uint, 0644);
+MODULE_PARM_DESC(lfd_min_120, "LTPO LFD minimum refresh in Hz when in 120 Hz mode (10/15/20/24/30/40/60/120; default 24)");
+
+static u8 s6e3fac_lfd_code(unsigned int hz, bool allow_120)
 {
+	if (allow_120 && hz >= 96)
+		return 0x00;
 	if (hz <= 10)
 		return 0x0B;
 	if (hz <= 15)
@@ -117,7 +123,8 @@ static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 	unsigned int vrefresh = s6e3fac_b5q_get_vrefresh(ctx);
 	u8 te_sel = (vrefresh == 60) ? 0x03 : 0x01;
 	u8 lfd_max = (vrefresh == 60) ? 0x01 : 0x00;
-	u8 lfd_min = (vrefresh == 60) ? s6e3fac_lfd_code(lfd_min_60) : 0x00;
+	u8 lfd_min = (vrefresh == 60) ? s6e3fac_lfd_code(lfd_min_60, false)
+				      : s6e3fac_lfd_code(lfd_min_120, true);
 	u8 te_cmd[4] = { 0xB9, 0x61, 0x00, te_sel };
 	u8 lfd_max_cmd[3] = { 0xBD, 0x00, lfd_max };
 	u8 lfd_min_cmd[3] = { 0xBD, 0x00, lfd_min };
@@ -246,16 +253,20 @@ static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x11, 0xBD);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD, 0x10);
 
-	/* LFD MIN (120Hz: 0x0000, 60Hz: lfd_min_60 default 24Hz = 0x0004) */
+	/* LFD MIN (60Hz: lfd_min_60 default 24Hz, 120Hz: lfd_min_120 default 24Hz) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x14, 0xBD);
 	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, lfd_min_cmd, sizeof(lfd_min_cmd));
 
-	/* Frame insertion (stock .dat: LFDMAX 60 w/ LFDMIN<60 allows step-down vs fixed 60/120) */
+	/* Frame insertion (stock .dat lines 451, 460, 461 for LFDMAX 60/120 step-down) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x7B, 0xBD);
 	if (vrefresh == 60 && lfd_min > 0x01) {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD,
 					     0x01, 0x00, 0x0B, 0x00, 0x0B, 0x00, 0x0B,
 					     0x00, 0x0B, 0x02, 0x00, 0x00, 0x00);
+	} else if (vrefresh == 120 && lfd_min > 0x01) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD,
+					     0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x0B,
+					     0x00, 0x0B, 0x02, 0x01, 0x04, 0x00);
 	} else {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBD,
 					     0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01,
@@ -436,9 +447,9 @@ static const struct drm_display_mode s6e3fac_b5q_modes[] = {
 	},
 };
 
-static unsigned int max_refresh = 60;
+static unsigned int max_refresh = 120;
 module_param(max_refresh, uint, 0644);
-MODULE_PARM_DESC(max_refresh, "Maximum advertised refresh rate in Hz (60 or 120; default 60)");
+MODULE_PARM_DESC(max_refresh, "Maximum advertised refresh rate in Hz (60 or 120; default 120, 60 Hz preferred)");
 
 static int s6e3fac_b5q_get_modes(struct drm_panel *panel,
 				 struct drm_connector *connector)

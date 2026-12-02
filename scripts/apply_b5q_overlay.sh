@@ -153,11 +153,14 @@ chown -R root:root "$R/usr/local/bin/"b5q-* "$R/usr/lib/steamos-arm/"b5q-* \
                    "$R/usr/lib/systemd/system/steamos-log-submitter.service.d" \
                    "$R/usr/lib/systemd/system/firewalld.service.d" \
                    "$R/usr/lib/systemd/system/systemd-suspend.service.d" \
+                   "$R/usr/lib/systemd/system/user@.service.d/10-b5q-delegate.conf" \
+                   "$R/usr/lib/systemd/user/session.slice.d/10-b5q-cpu.conf" \
                    "$R/usr/lib/systemd/user/steam.service.d/80-b5q-uclamp.conf" \
                    "$R/usr/lib/systemd/network/10-b5q-wlan0-mac.link" \
                    "$R/usr/lib/environment.d/60-b5q-gamescope.conf" \
                    "$R/usr/lib/modules-load.d/b5q.conf" \
                    "$R/usr/lib/udev/rules.d/60-b5q-gamepads.rules" \
+                   "$R/usr/lib/udev/rules.d/60-b5q-pm.rules" \
                    "$R/usr/lib/NetworkManager/conf.d/45-b5q-usb0-unmanaged.conf" \
                    "$R/usr/lib/NetworkManager/dispatcher.d/50-b5q-wifi-btcoex"
 chmod 0755 "$R/usr/local/bin/"b5q-* "$R/usr/lib/steamos-arm/"b5q-* \
@@ -180,11 +183,14 @@ chmod 0644 "$R/usr/lib/systemd/system/"b5q-*.service \
            "$R/usr/lib/systemd/system/steamos-log-submitter.service.d/99-b5q-disable.conf" \
            "$R/usr/lib/systemd/system/firewalld.service.d/99-b5q-disable.conf" \
            "$R/usr/lib/systemd/system/systemd-suspend.service.d/20-b5q-standby.conf" \
+           "$R/usr/lib/systemd/system/user@.service.d/10-b5q-delegate.conf" \
+           "$R/usr/lib/systemd/user/session.slice.d/10-b5q-cpu.conf" \
            "$R/usr/lib/systemd/user/steam.service.d/80-b5q-uclamp.conf" \
            "$R/usr/lib/systemd/network/10-b5q-wlan0-mac.link" \
            "$R/usr/lib/environment.d/60-b5q-gamescope.conf" \
            "$R/usr/lib/modules-load.d/b5q.conf" \
            "$R/usr/lib/udev/rules.d/60-b5q-gamepads.rules" \
+           "$R/usr/lib/udev/rules.d/60-b5q-pm.rules" \
            "$R/usr/lib/NetworkManager/conf.d/45-b5q-usb0-unmanaged.conf"
 
 mkdir -p "$R/usr/lib/systemd/user/gamescope-session.target.wants"

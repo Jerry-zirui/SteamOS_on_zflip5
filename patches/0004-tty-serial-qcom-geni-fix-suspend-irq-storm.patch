@@ -1,0 +1,42 @@
+From: Jerry-zirui <jerryou_cn@outlook.com>
+Subject: [PATCH] tty: serial: qcom-geni-serial: acknowledge pending IRQs during suspend window
+
+In uart_suspend_port(), uport->suspended is set to 1 before ops->stop_tx(),
+ops->stop_rx(), and ops->shutdown() (which calls disable_irq(uport->irq)).
+On level-triggered GENI DMA UARTs (e.g., SM8550 WCN6855 Bluetooth HCI UART),
+stopping RX/TX DMA raises status bits while uport->suspended is already 1
+and the IRQ line is still enabled. Returning IRQ_NONE without clearing the
+level-triggered status bits triggers an immediate IRQ storm ("irq N: nobody
+cared") that permanently disables the UART IRQ, breaking Bluetooth on resume.
+
+When uport->suspended is set but the device is not yet runtime-suspended
+(clocks still enabled before qcom_geni_serial_shutdown() calls disable_irq()
+and pm_runtime_put_sync()), clear pending GENI and DMA IRQ status registers
+and return IRQ_HANDLED.
+
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1211,8 +1211,22 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
+ 	struct tty_port *tport = &uport->state->port;
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+ 
+-	if (uport->suspended)
++	if (uport->suspended) {
++		if (!pm_runtime_suspended(uport->dev)) {
++			u32 s_irq = readl(uport->membase + SE_GENI_S_IRQ_STATUS);
++			u32 m_irq = readl(uport->membase + SE_GENI_M_IRQ_STATUS);
++			u32 dma_rx = readl(uport->membase + SE_DMA_RX_IRQ_STAT);
++			u32 dma_tx = readl(uport->membase + SE_DMA_TX_IRQ_STAT);
++
++			writel(s_irq, uport->membase + SE_GENI_S_IRQ_CLEAR);
++			writel(m_irq, uport->membase + SE_GENI_M_IRQ_CLEAR);
++			writel(dma_rx, uport->membase + SE_DMA_RX_IRQ_CLR);
++			writel(dma_tx, uport->membase + SE_DMA_TX_IRQ_CLR);
++			if (s_irq || m_irq || dma_rx || dma_tx)
++				return IRQ_HANDLED;
++		}
+ 		return IRQ_NONE;
++	}
+ 
+ 	uart_port_lock(uport);
+ 

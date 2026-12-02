@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# One-shot power management and s2idle wakeup policy for Samsung Galaxy Z Flip 5 (SM8550).
+
+# UFS 4.0: aggressive 10 ms Auto-Hibern8 + spm_lvl=5 (powerdown/link-off on s2idle)
+# Note: spm_lvl sysfs attr is created when the SCSI host binds, after platform add.
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="1d84000.ufshc", ATTR{auto_hibern8}="10000"
+ACTION=="add|change", SUBSYSTEM=="scsi_host", KERNELS=="1d84000.ufshc", RUN+="/bin/sh -c 'echo 5 > /sys/bus/platform/devices/1d84000.ufshc/spm_lvl'"
+
+# USB DWC3 & PCIe0 (WCN6855): enable Runtime PM autosuspend
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="a600000.usb", ATTR{power/control}="auto"
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:00:00.0", ATTR{power/control}="auto"
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:01:00.0", ATTR{power/control}="auto"
+
+# s2idle wakeup policy: keep only power key (pmic_pwrkey) enabled; block volume/charger spurious wakes
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="gpio-keys", ATTR{power/wakeup}="disabled"
+ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="max77705-charger", ATTR{power/wakeup}="disabled"
+ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="max170xx_battery", ATTR{power/wakeup}="disabled"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="c400000.spmi:pmic@0:pon@1300:pwrkey", ATTR{power/wakeup}="enabled"
