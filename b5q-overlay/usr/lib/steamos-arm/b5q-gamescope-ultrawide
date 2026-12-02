@@ -97,11 +97,14 @@ inject_ladder() {
 }
 
 enforce_display0() {
-  local cur_res
-  cur_res="$(DISPLAY=:0 xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')"
-  if [[ "$cur_res" == "1920x1080" ]]; then
-    xprop -display :0 -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
-      -set GAMESCOPE_XWAYLAND_MODE_CONTROL "0, 2640, 1080, 1" >/dev/null 2>&1 || true
+  local is_ext cur_res
+  is_ext="$(xprop -display :0 -root GAMESCOPE_DISPLAY_IS_EXTERNAL 2>/dev/null | awk -F'= ' '{print $2}')"
+  if [[ -z "$is_ext" || "$is_ext" == "0" ]]; then
+    cur_res="$(DISPLAY=:0 xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')"
+    if [[ -n "$cur_res" && "$cur_res" != "2640x1080" ]]; then
+      xprop -display :0 -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
+        -set GAMESCOPE_XWAYLAND_MODE_CONTROL "0, 2640, 1080, 1" >/dev/null 2>&1 || true
+    fi
   fi
   inject_ladder :0
 }
@@ -110,7 +113,11 @@ watch_display() {
   local disp="$1"
   local handler="$2"
   if command -v xev >/dev/null 2>&1; then
-    DISPLAY="$disp" xev -root -event randr 2>/dev/null | while IFS= read -r line; do
+    local xev_cmd=(xev -root -event randr)
+    if command -v stdbuf >/dev/null 2>&1; then
+      xev_cmd=(stdbuf -oL "${xev_cmd[@]}")
+    fi
+    DISPLAY="$disp" "${xev_cmd[@]}" 2>/dev/null | while IFS= read -r line; do
       case "$line" in
         *RRScreenChangeNotify*|*RRNotify*)
           "$handler" "$disp"
@@ -125,16 +132,9 @@ watch_display() {
   fi
 }
 
-# Brief startup settle window (catch Steam's initial mode switches on :0 and :1)
-for _ in $(seq 1 15); do
-  enforce_display0
-  [[ -S /tmp/.X11-unix/X1 ]] && inject_ladder :1
-  sleep 1
-done
-
-# Event-driven watchers for both :0 (Steam UI) and :1 (Games); zero idle polling
+# Start event-driven watchers first so no RandR event during Steam boot is missed
 pids=()
-trap 'kill "${pids[@]}" 2>/dev/null || true; exit 0' INT TERM
+trap 'kill 0 2>/dev/null || true; exit 0' INT TERM
 
 watch_display :0 enforce_display0 &
 pids+=($!)
@@ -143,5 +143,9 @@ if [[ -S /tmp/.X11-unix/X1 ]]; then
   watch_display :1 inject_ladder &
   pids+=($!)
 fi
+
+# Initial pass for already-ready displays
+enforce_display0
+[[ -S /tmp/.X11-unix/X1 ]] && inject_ladder :1
 
 wait
