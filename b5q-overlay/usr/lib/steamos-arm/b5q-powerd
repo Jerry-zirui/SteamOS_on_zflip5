@@ -58,7 +58,9 @@ CPU_TDP_FLOORS_KHZ = {
     "policy7": 1132800,
 }
 GPU_TDP_FLOOR_HZ = 295000000
-STEAM_GAME_CPU_MAX = "15000 100000"  # 15% of 1 core for CEF/Steam UI while gaming
+# Do NOT cap steam.service cpu.max during gameplay: Steam Input polls controllers
+# inside the steam process, so bandwidth throttling starves stick/camera updates.
+# Pinning steam.service to little cores (CPU 0-2) already isolates game cores (3-7).
 
 # Fanless SM8550 profiles with relaxed high-temperature thermal safety nets:
 #   Silent   : cool low-power cap (1.11 / 1.17 / 1.00 GHz, GPU 295 MHz; safety 62/70 C)
@@ -567,13 +569,13 @@ class B5QPower:
             self.game_active = active
             self.cef_reclaim_rounds = 0
             if active:
-                wr(f"{STEAM_CGROUP_DIR}/cpu.max", STEAM_GAME_CPU_MAX)
+                wr(f"{STEAM_CGROUP_DIR}/cpu.max", "max 100000")
                 self._pin_cgroup_threads(STEAM_CGROUP_DIR, {0, 1, 2})
-                log("game active -> steam.service cpu.max=15% (CPU 0-2) + pinning game threads to CPU 3-7")
+                log("game active -> pinning steam.service to CPU 0-2 and game threads to CPU 3-7")
             else:
                 wr(f"{STEAM_CGROUP_DIR}/cpu.max", "max 100000")
                 self._pin_cgroup_threads(STEAM_CGROUP_DIR, set(range(8)))
-                log("game exited -> steam.service cpu.max=max (CPU 0-7)")
+                log("game exited -> restored steam.service to CPU 0-7")
         if self.game_active:
             # Pin all threads in active Steam game scopes to big/prime cores (CPU 3-7: 4x A715 + 1x X3)
             try:
