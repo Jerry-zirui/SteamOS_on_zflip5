@@ -48,10 +48,17 @@ CEF_RECLAIM_MAX_ROUNDS = 8                      # stop after one-shot pass per g
 
 TDP_MIN_W = 3
 TDP_MAX_W = 12
-TDP_DEADBAND_W = 0.35
+TDP_DEADBAND_W = 0.25
 POWER_EXP = 2.2
 HYSTERESIS_MC = 4000
-POLICY0_TDP_FLOOR_KHZ = 787200
+# SM8550 4nm efficiency-knee floors for 3W gaming (avoid 499 MHz IPC collapse)
+CPU_TDP_FLOORS_KHZ = {
+    "policy0": 902400,
+    "policy3": 1056000,
+    "policy7": 1132800,
+}
+GPU_TDP_FLOOR_HZ = 295000000
+STEAM_GAME_CPU_MAX = "15000 100000"  # 15% of 1 core for CEF/Steam UI while gaming
 
 # Fanless SM8550 profiles with relaxed high-temperature thermal safety nets:
 #   Silent   : cool low-power cap (1.11 / 1.17 / 1.00 GHz, GPU 295 MHz; safety 62/70 C)
@@ -73,8 +80,8 @@ PROFILES = {
         "cpu3_max": 1536000,
         "cpu7_max": 1593600,
         "gpu_max": 348000000,
-        "soft_mc": 72000,
-        "hard_mc": 80000,
+        "soft_mc": 78000,
+        "hard_mc": 85000,
     },
     "turbo": {
         "label": "Turbo",
@@ -295,6 +302,7 @@ class B5QPower:
         self.cef_reclaim_rounds = 0
         self.last_snap = self.snapshot()
         wr(f"{STEAM_CGROUP_DIR}/memory.high", "max")
+        wr(f"{STEAM_CGROUP_DIR}/cpu.max", "max 100000")
         self.apply_steam_uclamp()
         self.apply_limits()
 
@@ -428,7 +436,7 @@ class B5QPower:
             if not freqs:
                 continue
             ceiling = snap_le(freqs, prof[key])
-            floor = POLICY0_TDP_FLOOR_KHZ if pol == "policy0" else freqs[0]
+            floor = CPU_TDP_FLOORS_KHZ.get(pol, freqs[0])
             cap = ceiling
             if open_loop_frac is not None:
                 cap = min(ceiling, open_loop_freq(freqs, turbo[key], open_loop_frac, floor=floor))
@@ -449,10 +457,10 @@ class B5QPower:
                 ceiling = snap_le(self.gfreqs, prof["gpu_max"])
                 cap = ceiling
                 if open_loop_frac is not None:
-                    cap = min(ceiling, open_loop_freq(self.gfreqs, turbo["gpu_max"], open_loop_frac))
+                    cap = min(ceiling, open_loop_freq(self.gfreqs, turbo["gpu_max"], open_loop_frac, floor=GPU_TDP_FLOOR_HZ))
                 total_gpu_steps = therm_gpu_steps + loop_gpu_steps
                 if total_gpu_steps > 0:
-                    cap = snap_step_down(self.gfreqs, cap, total_gpu_steps)
+                    cap = snap_step_down(self.gfreqs, cap, total_gpu_steps, floor=self.gfreqs[0])
                 wr(f"{self.gdir}/min_freq", self.gfreqs[0])
                 wr(f"{self.gdir}/max_freq", cap)
 
@@ -559,9 +567,11 @@ class B5QPower:
             self.game_active = active
             self.cef_reclaim_rounds = 0
             if active:
-                log("game active -> scheduling gentle idle CEF ZRAM reclaim")
+                wr(f"{STEAM_CGROUP_DIR}/cpu.max", STEAM_GAME_CPU_MAX)
+                log("game active -> steam.service cpu.max=15% + scheduling gentle idle CEF ZRAM reclaim")
             else:
-                log("game exited")
+                wr(f"{STEAM_CGROUP_DIR}/cpu.max", "max 100000")
+                log("game exited -> steam.service cpu.max=max")
         if self.game_active and self.cef_reclaim_rounds < CEF_RECLAIM_MAX_ROUNDS:
             psi = rd(f"{STEAM_CGROUP_DIR}/memory.pressure")
             if "avg10=" in psi:

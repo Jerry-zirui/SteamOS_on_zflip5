@@ -1,0 +1,3 @@
+# Samsung Galaxy Z Flip 5 (SM8550 3+4+1) handheld sched_ext configuration
+SCX_SCHEDULER=scx_lavd
+SCX_FLAGS='--autopower --pinned-slice-us 500'
