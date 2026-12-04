@@ -568,12 +568,32 @@ class B5QPower:
             self.cef_reclaim_rounds = 0
             if active:
                 wr(f"{STEAM_CGROUP_DIR}/cpu.max", STEAM_GAME_CPU_MAX)
-                wr(f"{STEAM_CGROUP_DIR}/cpuset.cpus", "0-2")
-                log("game active -> steam.service cpu.max=15% cpuset=0-2 + gentle idle CEF ZRAM reclaim")
+                self._pin_cgroup_threads(STEAM_CGROUP_DIR, {0, 1, 2})
+                log("game active -> steam.service cpu.max=15% (CPU 0-2) + pinning game threads to CPU 3-7")
             else:
                 wr(f"{STEAM_CGROUP_DIR}/cpu.max", "max 100000")
-                wr(f"{STEAM_CGROUP_DIR}/cpuset.cpus", "0-7")
-                log("game exited -> steam.service cpu.max=max cpuset=0-7")
+                self._pin_cgroup_threads(STEAM_CGROUP_DIR, set(range(8)))
+                log("game exited -> steam.service cpu.max=max (CPU 0-7)")
+        if self.game_active:
+            # Pin all threads in active Steam game scopes to big/prime cores (CPU 3-7: 4x A715 + 1x X3)
+            try:
+                for entry in os.scandir(APP_SLICE_DIR):
+                    if entry.is_dir() and entry.name.endswith(".scope") and (
+                        "steam_app" in entry.name.lower() or "steam-app" in entry.name.lower()
+                    ):
+                        self._pin_cgroup_threads(entry.path, {3, 4, 5, 6, 7})
+            except OSError:
+                pass
+
+    @staticmethod
+    def _pin_cgroup_threads(cgroup_dir: str, cpus: set[int]) -> None:
+        for tok in rd(f"{cgroup_dir}/cgroup.threads").split():
+            try:
+                tid = int(tok)
+                if os.sched_getaffinity(tid) != cpus:
+                    os.sched_setaffinity(tid, cpus)
+            except (ValueError, OSError):
+                pass
         if self.game_active and self.cef_reclaim_rounds < CEF_RECLAIM_MAX_ROUNDS:
             psi = rd(f"{STEAM_CGROUP_DIR}/memory.pressure")
             if "avg10=" in psi:
