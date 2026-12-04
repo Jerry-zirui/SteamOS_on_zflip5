@@ -37,13 +37,19 @@ PATH = "/org/steamos_arm/Power"
 IFACE = "com.steampowered.SteamOSManager1."
 STATE_FILE = "/var/lib/b5q-power/state.json"
 REMOTES_BATT = "/etc/steamos-manager/remotes.d/50-steamos-arm-battery.toml"
-STEAM_UCLAMP_PATH = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/session.slice/steam.service/cpu.uclamp.max"
+STEAM_CGROUP_DIR = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/session.slice/steam.service"
+APP_SLICE_DIR = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice"
+STEAM_UCLAMP_PATH = f"{STEAM_CGROUP_DIR}/cpu.uclamp.max"
 STEAM_UCLAMP_MAX = "35.00"
+CEF_RECLAIM_TRIGGER_BYTES = 1200 * 1024 * 1024  # only reclaim if steam.service > 1.2 GiB
+CEF_RECLAIM_FLOOR_BYTES = 900 * 1024 * 1024     # leave >= 900 MiB hot for Steam Input / Overlay
+CEF_RECLAIM_STEP_BYTES = 128 * 1024 * 1024      # bounded gentle reclaim chunk
+CEF_RECLAIM_MAX_ROUNDS = 8                      # stop after one-shot pass per game launch
 
 TDP_MIN_W = 3
 TDP_MAX_W = 12
 TDP_DEADBAND_W = 0.35
-POWER_EXP = 2.5
+POWER_EXP = 2.2
 HYSTERESIS_MC = 4000
 POLICY0_TDP_FLOOR_KHZ = 787200
 
@@ -193,17 +199,48 @@ def snap_step_down(freqs: list[int], cur: int, steps: int, floor: int = 0) -> in
     return target
 
 
-def open_loop_freq(freqs: list[int], ceiling: int, frac: float, floor: int = 0) -> int:
-    """Smooth nonlinear f^2.5 OPP cap bounded by [floor, ceiling] with zero dead-zone."""
+def snap_nearest(freqs: list[int], target: int, floor: int = 0) -> int:
     if not freqs:
-        return ceiling
+        return max(target, floor)
+    cands = [f for f in freqs if f >= floor] or [freqs[-1]]
+    return min(cands, key=lambda f: (abs(f - target), f))
+
+
+def open_loop_freq(freqs: list[int], full_ceiling: int, frac: float, floor: int = 0) -> int:
+    """Smooth nonlinear f^2.2 OPP cap across full hardware range [floor, full_ceiling]."""
+    if not freqs:
+        return full_ceiling
     f_lo = max(freqs[0], floor) if floor else freqs[0]
-    f_hi = max(f_lo, snap_le(freqs, ceiling))
+    f_hi = max(f_lo, snap_le(freqs, full_ceiling))
     frac = max(0.0, min(1.0, frac))
     lo_p = f_lo ** POWER_EXP
     hi_p = f_hi ** POWER_EXP
     target = int(round((lo_p + frac * (hi_p - lo_p)) ** (1.0 / POWER_EXP)))
-    return max(snap_le(freqs, f_lo), snap_le(freqs, target))
+    return min(f_hi, snap_nearest(freqs, target, floor=f_lo))
+
+
+def is_game_running() -> bool:
+    """Detect an active Steam game (strictly SteamLaunch reaper or game .scope, never system services)."""
+    try:
+        for entry in os.scandir(APP_SLICE_DIR):
+            if entry.is_dir() and entry.name.endswith(".scope") and (
+                "steam_app" in entry.name.lower() or "steam-app" in entry.name.lower()
+            ):
+                if rd(f"{entry.path}/cgroup.procs"):
+                    return True
+    except OSError:
+        pass
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            if rd(f"{entry.path}/comm") == "reaper":
+                cmdline = rd(f"{entry.path}/cmdline")
+                if "SteamLaunch" in cmdline and "AppId=" in cmdline:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def gpu_dir() -> str | None:
@@ -254,7 +291,10 @@ class B5QPower:
         self.tdp_step = 0
         self.closed_loop_active: bool | None = None
         self.steam_uclamp_ino: int | None = None
+        self.game_active = False
+        self.cef_reclaim_rounds = 0
         self.last_snap = self.snapshot()
+        wr(f"{STEAM_CGROUP_DIR}/memory.high", "max")
         self.apply_steam_uclamp()
         self.apply_limits()
 
@@ -382,6 +422,7 @@ class B5QPower:
         loop_cpu_steps = self.tdp_step if (tdp_on and self.closed_loop_active) else 0
         loop_gpu_steps = (self.tdp_step // 2) if (tdp_on and self.closed_loop_active) else 0
 
+        turbo = PROFILES["turbo"]
         for pol, key in (("policy0", "cpu0_max"), ("policy3", "cpu3_max"), ("policy7", "cpu7_max")):
             freqs = self.cpu_freqs.get(pol)
             if not freqs:
@@ -390,7 +431,7 @@ class B5QPower:
             floor = POLICY0_TDP_FLOOR_KHZ if pol == "policy0" else freqs[0]
             cap = ceiling
             if open_loop_frac is not None:
-                cap = open_loop_freq(freqs, ceiling, open_loop_frac, floor=floor)
+                cap = min(ceiling, open_loop_freq(freqs, turbo[key], open_loop_frac, floor=floor))
             total_steps = therm_cpu_steps + (loop_cpu_steps if pol != "policy0" else loop_cpu_steps // 2)
             if total_steps > 0:
                 cap = snap_step_down(freqs, cap, total_steps, floor=floor)
@@ -408,7 +449,7 @@ class B5QPower:
                 ceiling = snap_le(self.gfreqs, prof["gpu_max"])
                 cap = ceiling
                 if open_loop_frac is not None:
-                    cap = open_loop_freq(self.gfreqs, ceiling, open_loop_frac)
+                    cap = min(ceiling, open_loop_freq(self.gfreqs, turbo["gpu_max"], open_loop_frac))
                 total_gpu_steps = therm_gpu_steps + loop_gpu_steps
                 if total_gpu_steps > 0:
                     cap = snap_step_down(self.gfreqs, cap, total_gpu_steps)
@@ -511,8 +552,37 @@ class B5QPower:
         self.last_snap = now
         return False
 
+    def update_cef_zram(self) -> None:
+        """Gently compress idle Steam/CEF pages into ZRAM once a real game launches (never sets memory.high)."""
+        active = is_game_running()
+        if active != self.game_active:
+            self.game_active = active
+            self.cef_reclaim_rounds = 0
+            if active:
+                log("game active -> scheduling gentle idle CEF ZRAM reclaim")
+            else:
+                log("game exited")
+        if self.game_active and self.cef_reclaim_rounds < CEF_RECLAIM_MAX_ROUNDS:
+            psi = rd(f"{STEAM_CGROUP_DIR}/memory.pressure")
+            if "avg10=" in psi:
+                try:
+                    avg10 = float(psi.split("avg10=", 1)[1].split()[0])
+                    if avg10 >= 10.0:
+                        return
+                except (ValueError, IndexError):
+                    pass
+            try:
+                cur = int(rd(f"{STEAM_CGROUP_DIR}/memory.current", "0"))
+            except ValueError:
+                cur = 0
+            if cur > CEF_RECLAIM_TRIGGER_BYTES:
+                step = min(CEF_RECLAIM_STEP_BYTES, cur - CEF_RECLAIM_FLOOR_BYTES)
+                if step > 0 and wr(f"{STEAM_CGROUP_DIR}/memory.reclaim", step):
+                    self.cef_reclaim_rounds += 1
+
     def tick(self) -> bool:
         self.apply_steam_uclamp()
+        self.update_cef_zram()
         changed = self.update_thermal_level()
         changed = self.update_tdp_loop() or changed
         if changed:

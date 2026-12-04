@@ -22,7 +22,6 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 [ -x "$R/usr/bin/bash" ] || die "Invalid SteamOS rootfs at $R"
 [ -d "$KMOD_SRC" ] || die "Missing kernel modules $KMOD_SRC"
-[ -x "$BIN_SRC/b5q-cover-off" ] || die "Missing $BIN_SRC/b5q-cover-off"
 [ -x "$BIN_SRC/b5q-touchd" ] || die "Missing $BIN_SRC/b5q-touchd"
 [ -x "$BIN_SRC/hexagonrpcd" ] || die "Missing $BIN_SRC/hexagonrpcd"
 [ -d "$OVL/usr" ] || die "Missing b5q-overlay directory at $OVL"
@@ -142,7 +141,6 @@ fi
 # 5. Install static binaries + b5q-overlay tree
 log "Installing static B5Q binaries and b5q-overlay"
 mkdir -p "$R/usr/local/bin"
-install -m 0755 "$BIN_SRC/b5q-cover-off" "$R/usr/local/bin/b5q-cover-off"
 install -m 0755 "$BIN_SRC/b5q-touchd" "$R/usr/local/bin/b5q-touchd"
 install -m 0755 "$BIN_SRC/hexagonrpcd" "$R/usr/local/bin/hexagonrpcd"
 
@@ -158,8 +156,12 @@ chown -R root:root "$R/usr/local/bin/"b5q-* "$R/usr/lib/steamos-arm/"b5q-* \
                    "$R/usr/lib/systemd/system/user@.service.d/10-b5q-delegate.conf" \
                    "$R/usr/lib/systemd/user/session.slice.d/10-b5q-cpu.conf" \
                    "$R/usr/lib/systemd/user/steam.service.d/80-b5q-uclamp.conf" \
+                   "$R/usr/lib/systemd/user/steam.service.d/85-b5q-resolutions.conf" \
+                   "$R/usr/lib/systemd/user/steam.service.d/86-b5q-wsi-guard.conf" \
                    "$R/usr/lib/systemd/network/10-b5q-wlan0-mac.link" \
                    "$R/usr/lib/environment.d/60-b5q-gamescope.conf" \
+                   "$R/usr/lib/environment.d/65-b5q-gaming.conf" \
+                   "$R/usr/lib/sysctl.d/70-b5q-zram.conf" \
                    "$R/usr/lib/modules-load.d/b5q.conf" \
                    "$R/usr/lib/udev/rules.d/60-b5q-gamepads.rules" \
                    "$R/usr/lib/udev/rules.d/60-b5q-pm.rules" \
@@ -188,8 +190,12 @@ chmod 0644 "$R/usr/lib/systemd/system/"b5q-*.service \
            "$R/usr/lib/systemd/system/user@.service.d/10-b5q-delegate.conf" \
            "$R/usr/lib/systemd/user/session.slice.d/10-b5q-cpu.conf" \
            "$R/usr/lib/systemd/user/steam.service.d/80-b5q-uclamp.conf" \
+           "$R/usr/lib/systemd/user/steam.service.d/85-b5q-resolutions.conf" \
+           "$R/usr/lib/systemd/user/steam.service.d/86-b5q-wsi-guard.conf" \
            "$R/usr/lib/systemd/network/10-b5q-wlan0-mac.link" \
            "$R/usr/lib/environment.d/60-b5q-gamescope.conf" \
+           "$R/usr/lib/environment.d/65-b5q-gaming.conf" \
+           "$R/usr/lib/sysctl.d/70-b5q-zram.conf" \
            "$R/usr/lib/modules-load.d/b5q.conf" \
            "$R/usr/lib/udev/rules.d/60-b5q-gamepads.rules" \
            "$R/usr/lib/udev/rules.d/60-b5q-pm.rules" \
@@ -207,6 +213,7 @@ chown -R root:root "$R/usr/share/alsa/ucm2/Qualcomm/sm8550" "$R/usr/share/alsa/u
 chmod 0755 "$R/usr/share/alsa/ucm2/Qualcomm/sm8550" "$R/usr/share/alsa/ucm2/conf.d/sm8550"
 chmod 0644 "$R/usr/share/alsa/ucm2/Qualcomm/sm8550/"*.conf
 
+mirror_etc_file "dxvk.conf" 0644
 mirror_etc_file "gamescope/scripts/b5q.amoled.lua" 0644
 mirror_etc_file "systemd/system/home.mount" 0644
 mirror_etc_file "ssh/sshd_config.d/05-b5q-root.conf" 0644
@@ -418,7 +425,7 @@ for u in steamos-sm8550-expand-home.service konkrd.service \
     mask_unit "$u"
 done
 
-for u in sshd.service b5q-cover-off.service b5q-touchd.service \
+for u in sshd.service b5q-touchd.service \
          b5q-bt-addr.service b5q-hexagonrpcd.service b5q-power-sync.service \
          b5q-powerd.service b5q-usb-ncm.service b5q-zram-swap.service; do
     enable_unit "$u" multi-user.target
