@@ -584,33 +584,34 @@ class B5QPower:
                         self._pin_cgroup_threads(entry.path, {3, 4, 5, 6, 7})
             except OSError:
                 pass
+            if self.cef_reclaim_rounds < CEF_RECLAIM_MAX_ROUNDS:
+                psi = rd(f"{STEAM_CGROUP_DIR}/memory.pressure")
+                if "avg10=" in psi:
+                    try:
+                        avg10 = float(psi.split("avg10=", 1)[1].split()[0])
+                        if avg10 >= 10.0:
+                            return
+                    except (ValueError, IndexError):
+                        pass
+                try:
+                    cur = int(rd(f"{STEAM_CGROUP_DIR}/memory.current", "0"))
+                except ValueError:
+                    cur = 0
+                if cur > CEF_RECLAIM_TRIGGER_BYTES:
+                    step = min(CEF_RECLAIM_STEP_BYTES, cur - CEF_RECLAIM_FLOOR_BYTES)
+                    if step > 0 and wr(f"{STEAM_CGROUP_DIR}/memory.reclaim", step):
+                        self.cef_reclaim_rounds += 1
 
     @staticmethod
     def _pin_cgroup_threads(cgroup_dir: str, cpus: set[int]) -> None:
-        for tok in rd(f"{cgroup_dir}/cgroup.threads").split():
-            try:
-                tid = int(tok)
-                if os.sched_getaffinity(tid) != cpus:
-                    os.sched_setaffinity(tid, cpus)
-            except (ValueError, OSError):
-                pass
-        if self.game_active and self.cef_reclaim_rounds < CEF_RECLAIM_MAX_ROUNDS:
-            psi = rd(f"{STEAM_CGROUP_DIR}/memory.pressure")
-            if "avg10=" in psi:
+        for root, _dirs, _files in os.walk(cgroup_dir):
+            for tok in rd(f"{root}/cgroup.threads").split():
                 try:
-                    avg10 = float(psi.split("avg10=", 1)[1].split()[0])
-                    if avg10 >= 10.0:
-                        return
-                except (ValueError, IndexError):
+                    tid = int(tok)
+                    if os.sched_getaffinity(tid) != cpus:
+                        os.sched_setaffinity(tid, cpus)
+                except (ValueError, OSError):
                     pass
-            try:
-                cur = int(rd(f"{STEAM_CGROUP_DIR}/memory.current", "0"))
-            except ValueError:
-                cur = 0
-            if cur > CEF_RECLAIM_TRIGGER_BYTES:
-                step = min(CEF_RECLAIM_STEP_BYTES, cur - CEF_RECLAIM_FLOOR_BYTES)
-                if step > 0 and wr(f"{STEAM_CGROUP_DIR}/memory.reclaim", step):
-                    self.cef_reclaim_rounds += 1
 
     def tick(self) -> bool:
         self.apply_steam_uclamp()
