@@ -5,7 +5,7 @@
 -- Matches EDID-less DSI panel via DT model string and uses exact stock S6E3FAC 951 Mbps timings
 -- (fixed pixel clock 393,890 kHz with stretched VFP for 60 Hz, matching panel-samsung-s6e3fac-b5q.c).
 
-local b5q_refresh_rates = { 60, 120 }
+local b5q_refresh_rates = { 60 }
 local FIXED_CLOCK = 393891
 
 local function is_b5q()

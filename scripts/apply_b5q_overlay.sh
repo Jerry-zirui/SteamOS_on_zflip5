@@ -345,13 +345,15 @@ for base in [R / "etc", ETC_UPPER]:
     )
 
 # gamescope-session: disable VRR probe on command-mode single-rate S6E3FAC panel
+# and disable unified FPS/refresh merging so Quick Access exposes separate Refresh Rate (60/120 Hz) + Frame Limit sliders.
 patch_file(
     R / "usr/lib/steamos/gamescope-session",
-    "Samsung Galaxy Z Flip5",
+    "STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=0",
     "export STEAM_GAMESCOPE_VRR_SUPPORTED=1",
     "export STEAM_GAMESCOPE_VRR_SUPPORTED=1\n"
     'if grep -qa "Samsung Galaxy Z Flip5" /sys/firmware/devicetree/base/model 2>/dev/null; then\n'
     "  export STEAM_GAMESCOPE_VRR_SUPPORTED=0\n"
+    "  export STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=0\n"
     "fi",
 )
 
