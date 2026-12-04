@@ -1,3 +1,5 @@
 # Samsung Galaxy Z Flip 5 (SM8550 3+4+1) handheld sched_ext configuration
+# Use --no-core-compaction so scx_lavd does not compact latency-critical game/FEX
+# threads onto the in-order Cortex-A510 little cores (CPU 0-2).
 SCX_SCHEDULER=scx_lavd
-SCX_FLAGS='--autopower --pinned-slice-us 500'
+SCX_FLAGS='--no-core-compaction --pinned-slice-us 500'

@@ -568,10 +568,12 @@ class B5QPower:
             self.cef_reclaim_rounds = 0
             if active:
                 wr(f"{STEAM_CGROUP_DIR}/cpu.max", STEAM_GAME_CPU_MAX)
-                log("game active -> steam.service cpu.max=15% + scheduling gentle idle CEF ZRAM reclaim")
+                wr(f"{STEAM_CGROUP_DIR}/cpuset.cpus", "0-2")
+                log("game active -> steam.service cpu.max=15% cpuset=0-2 + gentle idle CEF ZRAM reclaim")
             else:
                 wr(f"{STEAM_CGROUP_DIR}/cpu.max", "max 100000")
-                log("game exited -> steam.service cpu.max=max")
+                wr(f"{STEAM_CGROUP_DIR}/cpuset.cpus", "0-7")
+                log("game exited -> steam.service cpu.max=max cpuset=0-7")
         if self.game_active and self.cef_reclaim_rounds < CEF_RECLAIM_MAX_ROUNDS:
             psi = rd(f"{STEAM_CGROUP_DIR}/memory.pressure")
             if "avg10=" in psi:
