@@ -1133,3 +1133,50 @@
 &xo_board {
 	clock-frequency = <76800000>;
 };
+
+/*
+ * Wave 2 PoP thermal tuning: slightly raise floor thresholds on LLCC/CPU bwmon
+ * so minor Steam UI / background bursts do not immediately jump LPDDR5X/LLCC
+ * into higher voltage corners on the fanless slab-mod package.
+ */
+&llcc_bwmon_opp_table {
+	opp-0 {
+		opp-peak-kBps = <2929000>;
+	};
+};
+
+&cpu_bwmon_opp_table {
+	opp-0 {
+		opp-peak-kBps = <5500000>;
+	};
+};
+
+/*
+ * #1 Adreno 740 conservative hardware undervolt (-1 RPMh voltage corner on
+ * 348..680 MHz gaming OPPs; 220/295 MHz idle floors left at stock corners).
+ */
+&gpu_opp_table {
+	opp-680000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
+	};
+
+	opp-615000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
+	};
+
+	opp-550000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
+	};
+
+	opp-475000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+	};
+
+	opp-401000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D0>;
+	};
+
+	opp-348000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
+	};
+};

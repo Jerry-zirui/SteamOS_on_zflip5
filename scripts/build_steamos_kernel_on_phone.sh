@@ -78,6 +78,21 @@ $SC --enable MAC80211_DEBUGFS
 $SC --enable ATH11K_DEBUGFS
 $SC --disable SLUB_DEBUG_ON
 
+# Wave 2: Multi-Gen LRU (MGLRU) + sched_ext (BTF + ARM64 BPF trampoline + scx_lavd)
+$SC --enable LRU_GEN
+$SC --enable LRU_GEN_ENABLED
+$SC --disable DEBUG_INFO_NONE
+$SC --disable DEBUG_INFO_REDUCED
+$SC --disable DEBUG_INFO_SPLIT
+$SC --enable DEBUG_INFO
+$SC --enable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
+$SC --enable DEBUG_INFO_BTF
+$SC --disable DEBUG_INFO_BTF_MODULES
+$SC --enable FUNCTION_TRACER
+$SC --enable FTRACE_SYSCALLS
+$SC --enable KPROBES
+$SC --enable SCHED_CLASS_EXT
+
 $SC --disable WERROR
 
 make O="$O" olddefconfig
@@ -104,7 +119,13 @@ for sym in \
     CONFIG_UCLAMP_TASK \
     CONFIG_UCLAMP_TASK_GROUP \
     CONFIG_PM_DEBUG \
-    CONFIG_ATH11K_DEBUGFS
+    CONFIG_ATH11K_DEBUGFS \
+    CONFIG_LRU_GEN \
+    CONFIG_LRU_GEN_ENABLED \
+    CONFIG_DEBUG_INFO_BTF \
+    CONFIG_FUNCTION_TRACER \
+    CONFIG_FTRACE_SYSCALLS \
+    CONFIG_SCHED_CLASS_EXT
 do
     if ! grep -q "^${sym}=y$" "$O/.config"; then
         echo "ERROR: ${sym} is NOT =y after olddefconfig!" >&2

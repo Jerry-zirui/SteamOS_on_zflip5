@@ -35,6 +35,12 @@ copy_with_libs /bin/busybox /bin/busybox
 copy_with_libs /usr/sbin/dropbear /usr/sbin/dropbear
 [ -x /usr/bin/dropbearkey ] && copy_with_libs /usr/bin/dropbearkey /usr/bin/dropbearkey || true
 [ -x /sbin/blkid ] && copy_with_libs /sbin/blkid /sbin/blkid || true
+# Prefer util-linux losetup for --direct-io=on (eliminates double page-cache on loop0)
+if [ -x /sbin/losetup ] && [ ! -L /sbin/losetup ]; then
+    copy_with_libs /sbin/losetup /sbin/losetup
+elif [ -x /usr/sbin/losetup ] && [ ! -L /usr/sbin/losetup ]; then
+    copy_with_libs /usr/sbin/losetup /sbin/losetup
+fi
 
 for app in $("$WORK/bin/busybox" --list 2>/dev/null || /bin/busybox --list); do
     if [ ! -e "$WORK/bin/$app" ] && [ ! -e "$WORK/sbin/$app" ] && [ ! -e "$WORK/usr/bin/$app" ] && [ ! -e "$WORK/usr/sbin/$app" ]; then
@@ -151,8 +157,8 @@ if [ -b /dev/sda37 ]; then
     if mount -t ext4 -o rw,noatime /dev/sda37 /mnt/sda37; then
         # Tier 0: SteamOS ARM64 loop rootfs (/steamos/root.img gated by /steamos/boot-steamos)
         if [ -f /mnt/sda37/steamos/boot-steamos ] && [ -f /mnt/sda37/steamos/root.img ]; then
-            echo "[ROOT] Found /steamos/boot-steamos + root.img -> attaching /dev/loop0..."
-            if losetup /dev/loop0 /mnt/sda37/steamos/root.img && mount -t ext4 -o rw,noatime /dev/loop0 /newroot; then
+            echo "[ROOT] Found /steamos/boot-steamos + root.img -> attaching /dev/loop0 (direct-io)..."
+            if (losetup --direct-io=on /dev/loop0 /mnt/sda37/steamos/root.img 2>/dev/null || losetup /dev/loop0 /mnt/sda37/steamos/root.img) && mount -t ext4 -o rw,noatime /dev/loop0 /newroot; then
                 INIT_BIN=""
                 if [ -x /newroot/sbin/init ] || [ -L /newroot/sbin/init ]; then
                     INIT_BIN=/sbin/init

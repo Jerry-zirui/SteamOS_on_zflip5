@@ -30,6 +30,7 @@ struct s6e3fac_b5q {
 	struct drm_dsc_config dsc;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
+	u8 cur_lfd_min;
 	bool prepared;
 };
 
@@ -96,6 +97,10 @@ static unsigned int lfd_min_120 = 24;
 module_param(lfd_min_120, uint, 0644);
 MODULE_PARM_DESC(lfd_min_120, "LTPO LFD minimum refresh in Hz when in 120 Hz mode (10/15/20/24/30/40/60/120; default 24)");
 
+static unsigned int lfd_bl_threshold = 500;
+module_param(lfd_bl_threshold, uint, 0644);
+MODULE_PARM_DESC(lfd_bl_threshold, "Brightness threshold above which LTPO LFD_MIN drops to 10 Hz (0=disable adaptive 10 Hz; default 500/2047)");
+
 static u8 s6e3fac_lfd_code(unsigned int hz, bool allow_120)
 {
 	if (allow_120 && hz >= 96)
@@ -115,20 +120,27 @@ static u8 s6e3fac_lfd_code(unsigned int hz, bool allow_120)
 	return 0x01;
 }
 
+static u8 s6e3fac_b5q_target_lfd_min(unsigned int vrefresh, u16 brightness)
+{
+	if (lfd_bl_threshold > 0 && brightness > lfd_bl_threshold)
+		return s6e3fac_lfd_code(10, false);
+	return (vrefresh == 60) ? s6e3fac_lfd_code(lfd_min_60, false)
+				: s6e3fac_lfd_code(lfd_min_120, true);
+}
+
 static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 {
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	struct drm_dsc_picture_parameter_set pps;
 	unsigned int vrefresh = s6e3fac_b5q_get_vrefresh(ctx);
+	u16 br = ctx->panel.backlight ? ctx->panel.backlight->props.brightness : 1024;
 	u8 te_sel = (vrefresh == 60) ? 0x03 : 0x01;
 	u8 lfd_max = (vrefresh == 60) ? 0x01 : 0x00;
-	u8 lfd_min = (vrefresh == 60) ? s6e3fac_lfd_code(lfd_min_60, false)
-				      : s6e3fac_lfd_code(lfd_min_120, true);
+	u8 lfd_min = s6e3fac_b5q_target_lfd_min(vrefresh, br);
 	u8 te_cmd[4] = { 0xB9, 0x61, 0x00, te_sel };
 	u8 lfd_max_cmd[3] = { 0xBD, 0x00, lfd_max };
 	u8 lfd_min_cmd[3] = { 0xBD, 0x00, lfd_min };
-	u16 br = ctx->panel.backlight ? ctx->panel.backlight->props.brightness : 1024;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -323,9 +335,11 @@ static int s6e3fac_b5q_on(struct s6e3fac_b5q *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xFC, 0xA5, 0xA5);
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	if (!dsi_ctx.accum_err)
-		dev_info(&dsi->dev, "S6E3FAC initialized at %u Hz (LFD_MAX=0x%02x, LFD_MIN=0x%02x, TE=0x%02x)\n",
-			 vrefresh, lfd_max, lfd_min, te_sel);
+	if (!dsi_ctx.accum_err) {
+		ctx->cur_lfd_min = lfd_min;
+		dev_info(&dsi->dev, "S6E3FAC initialized at %u Hz (LFD_MAX=0x%02x, LFD_MIN=0x%02x, TE=0x%02x, br=%u)\n",
+			 vrefresh, lfd_max, lfd_min, te_sel, br);
+	}
 	return dsi_ctx.accum_err;
 }
 
@@ -493,6 +507,7 @@ static int s6e3fac_b5q_bl_update_status(struct backlight_device *bl)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	u16 brightness = backlight_get_brightness(bl);
 	u8 br_cmd[3] = { 0x51, (brightness >> 8) & 0x0F, brightness & 0xFF };
+	u8 target_lfd_min = s6e3fac_b5q_target_lfd_min(s6e3fac_b5q_get_vrefresh(ctx), brightness);
 
 	if (!ctx->prepared)
 		return 0;
@@ -500,8 +515,20 @@ static int s6e3fac_b5q_bl_update_status(struct backlight_device *bl)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF0, 0x5A, 0x5A);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x28);
 	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, br_cmd, sizeof(br_cmd));
+	if (target_lfd_min != ctx->cur_lfd_min) {
+		u8 lfd_min_cmd[3] = { 0xBD, 0x00, target_lfd_min };
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB0, 0x00, 0x14, 0xBD);
+		mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, lfd_min_cmd, sizeof(lfd_min_cmd));
+	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF7, 0x0F);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF0, 0xA5, 0xA5);
+
+	if (!dsi_ctx.accum_err && target_lfd_min != ctx->cur_lfd_min) {
+		ctx->cur_lfd_min = target_lfd_min;
+		dev_dbg(&ctx->dsi->dev, "adaptive LTPO LFD_MIN -> 0x%02x (br=%u)\n",
+			target_lfd_min, brightness);
+	}
 
 	return dsi_ctx.accum_err;
 }
