@@ -3,6 +3,23 @@
 # Copyright (C) 2026 Jerry-zirui (https://github.com/Jerry-zirui/SteamOS_on_zflip5)
 # Usage: b5q-reboot [linux|android|download]
 TARGET="${1:-linux}"
+
+clear_recovery_flags() {
+  if [ -b /dev/sda10 ]; then
+    MISC_HDR=$(dd if=/dev/sda10 bs=13 count=1 2>/dev/null || true)
+    if [ "$MISC_HDR" = "boot-recovery" ]; then
+      dd if=/dev/zero of=/dev/sda10 bs=4096 count=1 conv=notrunc 2>/dev/null || true
+    fi
+  fi
+  if [ -b /dev/sda7 ]; then
+    PARAM_HEX=$(dd if=/dev/sda7 bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
+    if [ "$PARAM_HEX" = "02000000" ]; then
+      dd if=/dev/zero of=/dev/sda7 bs=4 count=1 conv=notrunc 2>/dev/null || true
+    fi
+  fi
+}
+
+clear_recovery_flags
 sync
 case "$TARGET" in
   linux|recovery)
@@ -12,6 +29,9 @@ case "$TARGET" in
     exec python3 -c "import ctypes; l=ctypes.CDLL(None,use_errno=True); r=l.syscall(ctypes.c_long(142),ctypes.c_uint(0xfee1dead),ctypes.c_uint(0x28121969),ctypes.c_uint(0xa1b2c3d4),ctypes.c_char_p(b\"bootloader\")); print(r, ctypes.get_errno())"
     ;;
   android|normal)
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl reboot && exit 0
+    fi
     exec /sbin/reboot -f
     ;;
   *)

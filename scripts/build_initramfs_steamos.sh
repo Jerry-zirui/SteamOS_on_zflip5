@@ -117,6 +117,17 @@ if [ -b /dev/sda10 ]; then
     fi
 fi
 
+# Auto-clear Samsung ABL PARAM_BOOT_RECOVERY_ENTER (2) in param (/dev/sda7[0..3])
+# ABL writes 0x02000000 into param offset 0 when entering recovery and does not
+# clear it on subsequent normal reboots, looping all normal boots back to recovery.
+if [ -b /dev/sda7 ]; then
+    PARAM_HEX=$(dd if=/dev/sda7 bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
+    if [ "$PARAM_HEX" = "02000000" ]; then
+        dd if=/dev/zero of=/dev/sda7 bs=4 count=1 conv=notrunc 2>/dev/null && sync
+        echo "[PARAM] Cleared recovery flag on /dev/sda7 -> normal reboot returns to Android"
+    fi
+fi
+
 # Bring up macOS-native USB CDC-NCM Ethernet gadget EARLY so it persists across switch_root
 G=/sys/kernel/config/usb_gadget/g1
 if [ -d /sys/kernel/config/usb_gadget ]; then

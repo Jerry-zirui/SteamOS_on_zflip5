@@ -31,7 +31,7 @@ python3 "$MKBOOT" \
     --cmdline "$CMDLINE" \
     --output "$IMG"
 
-IMG_SZ=$(stat -c %s "$IMG")
+IMG_SZ=$(wc -c < "$IMG")
 PART_SZ=$(blockdev --getsize64 "$PART")
 IMG_SHA=$(sha256sum "$IMG" | awk '{print $1}')
 
