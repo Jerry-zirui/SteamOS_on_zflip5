@@ -63,10 +63,13 @@ case "$TARGET" in
     ;;
   android|normal)
     # Match stock sec_qc_rbcmd_default_reason(): pon_reason@69=0x14, restart@48=0x00, imem@0x146aa65c=0
-    # Otherwise ABL GetResetReason() sees 0x01/0x60 and forces recovery + rewrites param=2.
+    # Use PSCI SYSTEM_RESET2 (warm reset) so PMIC PON / IMEM aren't treated as cold/hard reset by XBL/ABL.
     set_sdam_byte 0x48 0x00
     set_sdam_byte 0x69 0x14
     clear_imem_restart_reason
+    if [ -w /sys/kernel/reboot/mode ]; then
+      echo warm > /sys/kernel/reboot/mode 2>/dev/null || true
+    fi
     sync
     if command -v systemctl >/dev/null 2>&1; then
       systemctl reboot && exit 0

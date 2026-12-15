@@ -113,6 +113,7 @@ if [ -b /dev/sda10 ]; then
     MISC_HDR=$(dd if=/dev/sda10 bs=13 count=1 2>/dev/null || true)
     if [ "$MISC_HDR" = "boot-recovery" ]; then
         dd if=/dev/zero of=/dev/sda10 bs=4096 count=1 2>/dev/null && sync
+        echo "<6>[B5Q-INIT] Cleared boot-recovery flag on /dev/sda10" > /dev/kmsg 2>/dev/null || true
         echo "[MISC] Cleared boot-recovery flag on /dev/sda10"
     fi
 fi
@@ -122,6 +123,7 @@ fi
 # clear it on subsequent normal reboots, looping all normal boots back to recovery.
 if [ -b /dev/sda7 ]; then
     PARAM_HEX=$(dd if=/dev/sda7 bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
+    echo "<6>[B5Q-INIT] pre-clear sda7[0..3]=$PARAM_HEX" > /dev/kmsg 2>/dev/null || true
     if [ "$PARAM_HEX" = "02000000" ]; then
         dd if=/dev/zero of=/dev/sda7 bs=4 count=1 conv=notrunc 2>/dev/null && sync
         echo "[PARAM] Cleared recovery flag on /dev/sda7 -> normal reboot returns to Android"
