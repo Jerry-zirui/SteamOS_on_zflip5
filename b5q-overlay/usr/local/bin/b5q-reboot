@@ -19,16 +19,55 @@ clear_recovery_flags() {
   fi
 }
 
+set_sdam_byte() {
+  OFF="$1"
+  VAL="$2"
+  NVMEM="/sys/bus/nvmem/devices/spmi_sdam0/nvmem"
+  if [ -w "$NVMEM" ]; then
+    python3 - "$NVMEM" "$OFF" "$VAL" <<'PY' 2>/dev/null || true
+import sys
+path, off, val = sys.argv[1], int(sys.argv[2], 0), int(sys.argv[3], 0)
+with open(path, "r+b", buffering=0) as f:
+    f.seek(off)
+    f.write(bytes([val]))
+PY
+  fi
+}
+
+clear_imem_restart_reason() {
+  if [ -w /dev/mem ]; then
+    python3 - <<'PY' 2>/dev/null || true
+import mmap, os, struct
+fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+try:
+    mm = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x146aa000)
+    mm[0x65c:0x660] = struct.pack("<I", 0)
+    mm.close()
+finally:
+    os.close(fd)
+PY
+  fi
+}
+
 clear_recovery_flags
-sync
 case "$TARGET" in
   linux|recovery)
+    set_sdam_byte 0x69 0x00
+    sync
     exec python3 -c "import ctypes; l=ctypes.CDLL(None,use_errno=True); r=l.syscall(ctypes.c_long(142),ctypes.c_uint(0xfee1dead),ctypes.c_uint(0x28121969),ctypes.c_uint(0xa1b2c3d4),ctypes.c_char_p(b\"recovery\")); print(r, ctypes.get_errno())"
     ;;
   download|bootloader)
+    set_sdam_byte 0x69 0x00
+    sync
     exec python3 -c "import ctypes; l=ctypes.CDLL(None,use_errno=True); r=l.syscall(ctypes.c_long(142),ctypes.c_uint(0xfee1dead),ctypes.c_uint(0x28121969),ctypes.c_uint(0xa1b2c3d4),ctypes.c_char_p(b\"bootloader\")); print(r, ctypes.get_errno())"
     ;;
   android|normal)
+    # Match stock sec_qc_rbcmd_default_reason(): pon_reason@69=0x14, restart@48=0x00, imem@0x146aa65c=0
+    # Otherwise ABL GetResetReason() sees 0x01/0x60 and forces recovery + rewrites param=2.
+    set_sdam_byte 0x48 0x00
+    set_sdam_byte 0x69 0x14
+    clear_imem_restart_reason
+    sync
     if command -v systemctl >/dev/null 2>&1; then
       systemctl reboot && exit 0
     fi
